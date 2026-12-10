@@ -66,7 +66,7 @@ class PlatformCloudClient:
         self.base_url = os.environ.get("YLHB_CLOUD_BASE_URL", "").rstrip("/")
         self.read_only = os.getenv("YLHB_CLOUD_READ_ONLY", "false").strip().lower() in TRUE_VALUES
         self.token = os.environ.get("YLHB_CLOUD_ROBOT_TOKEN", "") if token is None else token
-        self.configured = _safe_server_url(self.base_url).startswith("https://") and bool(self.token)
+        self.configured = _safe_server_url(self.base_url).startswith(("https://", "http://") if os.getenv("YLHB_CLOUD_ALLOW_HTTP") == "1" else "https://") and bool(self.token)
         default_enabled = os.environ.get("YLHB_CLOUD_ENABLED", "false").strip().lower() in TRUE_VALUES
         override = self.store.cloud_state("cloud_enabled_override", "").strip().lower()
         self.desired_enabled = self.configured and ((override == "true") if override in {"true", "false"} else default_enabled)
@@ -87,7 +87,7 @@ class PlatformCloudClient:
         self._last_successful_egress: Dict[str, Any] = {}
         config_error = ""
         try:
-            self._context = ssl.create_default_context(cafile=os.environ.get("YLHB_CLOUD_CA_FILE") or None)
+            self._context = None if self.base_url.startswith("http://") else ssl.create_default_context(cafile=os.environ.get("YLHB_CLOUD_CA_FILE") or None)
         except OSError as exc:
             self._context = ssl.create_default_context()
             self.configured = False

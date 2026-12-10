@@ -108,7 +108,7 @@ class InspectionImageUploadWorker:
         self.current_capture_kind = ""
         self._capture_error = ""
         try:
-            self._context = ssl.create_default_context(
+            self._context = None if self.base_url.startswith("http://") else ssl.create_default_context(
                 cafile=os.environ.get("YLHB_CLOUD_CA_FILE") or None
             )
         except OSError:
@@ -315,7 +315,8 @@ class InspectionImageUploadWorker:
 
     def _upload(self, record: Dict[str, Any]) -> Dict[str, Any]:
         parsed = urllib.parse.urlsplit(self.base_url)
-        if parsed.scheme != "https" or not parsed.hostname:
+        allow_http = os.getenv("YLHB_CLOUD_ALLOW_HTTP") == "1" and parsed.scheme == "http"
+        if not parsed.hostname or (parsed.scheme != "https" and not allow_http):
             raise InspectionImageUploadError(
                 "cloud URL must use HTTPS", retryable=False
             )
@@ -351,9 +352,10 @@ class InspectionImageUploadWorker:
             raise InspectionImageUploadError(
                 "multipart request exceeds configured size limit", retryable=False
             )
-        connection = http.client.HTTPSConnection(
-            parsed.hostname, parsed.port, timeout=self.timeout, context=self._context
-        )
+        if parsed.scheme == "https":
+            connection = http.client.HTTPSConnection(parsed.hostname, parsed.port, timeout=self.timeout, context=self._context)
+        else:
+            connection = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=self.timeout)
         path = f"{parsed.path.rstrip('/')}/robot-api/v1/inspection-images"
         try:
             connection.putrequest("POST", path)

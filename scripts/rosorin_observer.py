@@ -5,10 +5,12 @@ import hashlib
 import json
 import math
 import os
+import ssl
 import struct
 import threading
 import time
 import urllib.request
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -554,6 +556,17 @@ def snapshot_handler(node, operations=None):
     return Snapshot
 
 
+class LanObserverServer(ThreadingHTTPServer):
+    def __init__(self, address, handler, tls):
+        self.tls = tls
+        super().__init__(address, handler)
+
+    def finish_request(self, request, client_address):
+        request.settimeout(4)
+        with self.tls.wrap_socket(request, server_side=True) as secure:
+            super().finish_request(secure, client_address)
+
+
 def main():
     robot = os.environ["ROSORIN_DEVICE_ID"]
     token = Path(os.environ["ROSORIN_DEVICE_TOKEN_FILE"]).read_text().strip()
@@ -579,27 +592,57 @@ def main():
             single_goal = SingleGoal(node, timeout)
         operations = MappingOperations(node, root, Path(os.environ["ROSORIN_OPERATIONS_TOKEN_FILE"]).read_text().strip(),
                                        uploader, single_goal)
-    server = ThreadingHTTPServer(("127.0.0.1", int(os.getenv("ROSORIN_PREVIEW_PORT", "18086"))), snapshot_handler(node, operations))
+    host = os.getenv("ROSORIN_PREVIEW_HOST") or "127.0.0.1"
+    address = (host, int(os.getenv("ROSORIN_PREVIEW_PORT", "18086")))
+    handler = snapshot_handler(node, operations)
+    if not (os.getenv("ROSORIN_PREVIEW_CERT") or os.getenv("ROSORIN_PREVIEW_KEY")):
+        server = ThreadingHTTPServer(address, handler)
+    else:
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(os.environ["ROSORIN_PREVIEW_CERT"], os.environ["ROSORIN_PREVIEW_KEY"])
+        server = LanObserverServer(address, handler, tls)
+    heartbeat_tls = ssl.create_default_context(cafile=os.getenv("YLHB_CLOUD_CA_FILE")) if url.startswith("https://") else None
     stopped = threading.Event()
 
     def heartbeat():
+        failures = 0
+        last_success = None
         while not stopped.is_set():
             node.update_launches()
             body = {"robotId": robot, "bootId": boot, "softwareVersion": "rosorin-observer/1",
                     "state": "idle", "protocolVersion": "1.0", "latestLocalEventSequence": 0,
                     "acceptCommands": False, "health": node.health(),
                     "capabilities": {"remoteImmediateStart": False, "localConfirmStart": False}}
+            request_id = uuid.uuid4().hex
+            started = time.monotonic()
             req = urllib.request.Request(url, json.dumps(body).encode(), headers={
-                "Content-Type": "application/json", "Authorization": "Bearer " + token})
+                "Content-Type": "application/json", "Authorization": "Bearer " + token,
+                "X-Request-ID": request_id})
             try:
-                with urllib.request.urlopen(req, timeout=2) as response:
+                with urllib.request.urlopen(req, timeout=2, context=heartbeat_tls) as response:
                     reply = json.load(response)
                     if operations and operations.single_goal and isinstance(reply, dict) and "command" in reply:
                         operations.single_goal.heartbeat()
                     if isinstance(reply, dict) and reply.get("command"):
                         node.get_logger().error("Unexpected command ignored by observer")
+                elapsed = time.monotonic() - started
+                if failures or last_success is None or elapsed >= 1:
+                    node.get_logger().info(f"heartbeat_ok request={request_id} elapsed_ms={elapsed*1000:.0f} "
+                                           f"previous_failures={failures}")
+                failures = 0
+                last_success = time.monotonic()
             except (ValueError, OSError) as exc:
-                node.get_logger().warning(f"Heartbeat failed: {exc}")
+                failures += 1
+                elapsed = time.monotonic() - started
+                age = f"{time.monotonic()-last_success:.1f}" if last_success is not None else "unknown"
+                try:
+                    wireless = next((line.strip() for line in Path("/proc/net/wireless").read_text().splitlines()
+                                     if line.lstrip().startswith("wlan0:")), "unavailable")
+                except OSError:
+                    wireless = "unavailable"
+                node.get_logger().warning(f"heartbeat_failed request={request_id} elapsed_ms={elapsed*1000:.0f} "
+                                          f"failures={failures} last_ok_age_s={age} load1={os.getloadavg()[0]:.2f} "
+                                          f"wireless='{wireless}' error={exc}")
             stopped.wait(3)
 
     threading.Thread(target=server.serve_forever, daemon=True).start()

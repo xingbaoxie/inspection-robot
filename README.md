@@ -37,7 +37,7 @@ python3 scripts/smoke_robot_platform_v1.py
 | 单点导航和失联保护 | `ROSORIN_SINGLE_GOAL_LINK_TIMEOUT_SEC` |
 | 正式巡检与照片回传 | `ROSORIN_PATROL_ENABLED=true`、`YLHB_CLOUD_ENABLED=true`、持久目录 `ROSORIN_PATROL_STORE`，带拍照点时启用 `YLHB_INSPECTION_IMAGE_UPLOAD_ENABLED=true` |
 
-在现场空闲时停止已有的手工观察进程，再执行 `systemctl --user daemon-reload` 和 `systemctl --user start rosorin-observer`。只读检查使用 `systemctl --user status rosorin-observer` 和 `journalctl --user -u rosorin-observer`。通过 SSH 转发访问设备回环端口 18086。用 `/live` 核对里程、雷达、IMU、RGB 的更新时间，用 `/preview.jpg` 检查新画面，以平台收到的新心跳判断在线。厂商建图或导航可独立运行。
+在现场空闲时停止已有的手工观察进程，再执行 `systemctl --user daemon-reload` 和 `systemctl --user start rosorin-observer`。只读检查使用 `systemctl --user status rosorin-observer` 和 `journalctl --user -u rosorin-observer`。默认监听回环地址。局域网测试车使用 HTTP 直连：设置 `ROSORIN_PREVIEW_HOST` 为车端局域网地址，清除 `ROSORIN_PREVIEW_CERT`、`ROSORIN_PREVIEW_KEY` 和 `YLHB_CLOUD_CA_FILE`，启用 `YLHB_CLOUD_ALLOW_HTTP=1`。管理端读取车端 HTTP 18086，`ROSORIN_HEARTBEAT_URL` 与 `YLHB_CLOUD_BASE_URL` 指向车端可达的管理端 HTTP 入口。用 `/live` 核对里程、雷达、IMU、RGB 的更新时间，用 `/preview.jpg` 检查新画面，以平台收到的新心跳判断在线。厂商建图或导航可独立运行。
 
 ## 建图、导航与巡检
 

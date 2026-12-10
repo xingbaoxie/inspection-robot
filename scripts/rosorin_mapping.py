@@ -28,6 +28,22 @@ def process_key(pid):
     return f"{boot}:{pid}:{stat[19]}"
 
 
+def group_has_live_members(pgid):
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    # A zombie keeps its process group visible to killpg until its parent reaps it.
+    for path in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            fields = path.read_text(errors="replace").rsplit(")", 1)[1].split()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        if int(fields[2]) == pgid and fields[0] not in ("Z", "X"):
+            return True
+    return False
+
+
 class MappingOperations:
     def __init__(self, node, root, token, uploader, single_goal=None):
         self.node = node
@@ -455,9 +471,7 @@ class MappingOperations:
                 # Vendor Nav2 launch can spend ten seconds in each shutdown stage.
                 stop_deadline = time.monotonic() + (40 if kind == "NAV_STOP" else 10)
                 while time.monotonic() < stop_deadline:
-                    try:
-                        os.killpg(row["pid"], 0)
-                    except ProcessLookupError:
+                    if not group_has_live_members(row["pid"]):
                         break
                     time.sleep(.25)
                 else:

@@ -143,7 +143,7 @@ class MapUploadWorker:
         self._thread: threading.Thread | None = None
         self.current_task_id = ""
         try:
-            self._context = ssl.create_default_context(
+            self._context = None if self.base_url.startswith("http://") else ssl.create_default_context(
                 cafile=os.environ.get("YLHB_CLOUD_CA_FILE") or None
             )
         except OSError:
@@ -342,7 +342,8 @@ class MapUploadWorker:
 
     def _upload(self, record: Dict[str, Any]) -> Dict[str, Any]:
         parsed = urllib.parse.urlsplit(self.base_url)
-        if parsed.scheme != "https" or not parsed.hostname:
+        allow_http = os.getenv("YLHB_CLOUD_ALLOW_HTTP") == "1" and parsed.scheme == "http"
+        if not parsed.hostname or (parsed.scheme != "https" and not allow_http):
             raise MapUploadError("cloud URL must use HTTPS", retryable=False)
         yaml_path, pgm_path = Path(record["yaml_path"]), Path(record["pgm_path"])
         if not yaml_path.is_file() or not pgm_path.is_file():
