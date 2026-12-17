@@ -1,4 +1,4 @@
-# 智能巡检平台 · ROSOrin 车端
+# 智能巡检平台 · ROSOrin 车端（`inspection-robot`）
 
 本项目为 11.93 的 ROSOrin / MentorPi 小车提供平台适配器。底盘、雷达、IMU、Aurora 相机、SLAM 和 Nav2 由设备现有的 ROS 2 Humble 工作空间提供。本仓库读取遥测，对接现有建图与导航，执行平台巡检并回传照片和事件。
 
@@ -16,7 +16,7 @@
 
 ## 车端部署与只读检查
 
-本地受管导航以 Point1 B 为基线，使用原厂二维雷达、EKF 里程计、IMU、Navfn 和 RotationShim + TEB。部署前须确认基础驱动已运行，容器内已有完整的 `/home/ubuntu/shared/rosorin-original-20261216a/navigation-point1-b`、行为树和路线检查插件。缺少依赖时拒绝加载，不回退到系统导航入口。旧版[雷达避障实验记录](../历史导航调试归档/15_历史避障实验文档/electric-power-inspection-robot/docs/ROSOrin雷达避障验收.md)仅供追溯。
+本地受管导航以 Point1 B 为基线，使用原厂二维雷达、EKF 里程计、IMU、Navfn 和 RotationShim + TEB。部署前须确认基础驱动已运行，容器内已有完整的 `/home/ubuntu/shared/rosorin-original-20261216a/navigation-point1-b`、行为树和路线检查插件。缺少依赖时拒绝加载，不回退到系统导航入口。旧版雷达避障实验记录见本地工作区的「历史导航调试归档/15_历史避障实验文档」，仅供追溯。
 
 单点、巡检和返程使用 B 版默认行为树，可能触发清图、旋转和等待。平台检查里程计和雷达数据时效，结合 IMU 判断停稳，并在到点后复核定位和误差（0.10 m、0.35 rad）。这些检查不能替代独立的碰撞保护。带部署的导航会从冻结路线生成会话专用禁行区，普通地图直接加载 B 版。现场发布前须重新验收。
 
@@ -97,4 +97,4 @@ python3 -m pytest -q src/ylhb_mobile_bridge/test
 python3 src/ylhb_mobile_bridge/test/smoke_robot_platform_v1.py
 ```
 
-设备协议由[管理平台仓库](https://github.com/xingbaoxie/Intelligent-Power-Inspection/blob/dev/docs/protocol/robot-platform-v1.md)统一维护。联调时请核对对应平台版本的 `docs/protocol/robot-platform-v1.md`，本仓库不再保存副本。
+设备协议由[管理平台仓库](https://github.com/xingbaoxie/inspection-platform/blob/dev/docs/protocol/robot-platform-v1.md)统一维护。联调时请核对对应平台版本的 `docs/protocol/robot-platform-v1.md`，本仓库不再保存副本。
