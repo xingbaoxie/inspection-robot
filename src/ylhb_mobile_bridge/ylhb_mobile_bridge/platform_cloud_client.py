@@ -10,7 +10,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
-from typing import Any, Dict
+from typing import Any, Callable, Dict
 
 from .platform_store import (
     COMMAND_STATE_ACKED,
@@ -324,16 +324,30 @@ class PlatformCloudClient:
         )
         return {"ready": ready, "error": error}
 
-    def download_deployment(self, deployment_id: str) -> Dict[str, Any]:
-        return self._download_deployment(deployment_id)
+    def download_deployment(
+        self,
+        deployment_id: str,
+        *,
+        local_map: Callable[[Dict[str, Any]], tuple[bytes, bytes] | None] | None = None,
+    ) -> Dict[str, Any]:
+        return self._download_deployment(deployment_id, local_map=local_map)
 
-    def _download_deployment(self, deployment_id: str) -> Dict[str, Any]:
+    def _download_deployment(
+        self,
+        deployment_id: str,
+        *,
+        local_map: Callable[[Dict[str, Any]], tuple[bytes, bytes] | None] | None = None,
+    ) -> Dict[str, Any]:
         manifest = self._request("GET", f"/robot-api/v1/deployments/{deployment_id}/manifest")
         if manifest.get("robotId") != self.robot_id or manifest.get("deploymentId", deployment_id) != deployment_id:
             raise PlatformStoreError("INVALID_REQUEST", "downloaded deployment identity mismatch")
         route = self._request("GET", f"/robot-api/v1/deployments/{deployment_id}/route", binary=True)
-        yaml_bytes = self._request("GET", f"/robot-api/v1/deployments/{deployment_id}/yaml", binary=True)
-        pgm = self._request("GET", f"/robot-api/v1/deployments/{deployment_id}/pgm", binary=True)
+        files = local_map(manifest) if local_map else None
+        if files:
+            yaml_bytes, pgm = files
+        else:
+            yaml_bytes = self._request("GET", f"/robot-api/v1/deployments/{deployment_id}/yaml", binary=True)
+            pgm = self._request("GET", f"/robot-api/v1/deployments/{deployment_id}/pgm", binary=True)
         return self.store.install(deployment_id, manifest, route, yaml_bytes, pgm)
 
     def _prepared_command(self, record: Dict[str, Any]) -> Dict[str, Any]:

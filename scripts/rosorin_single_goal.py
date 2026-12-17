@@ -22,6 +22,30 @@ class SingleGoal:
         self.lock = threading.Lock()
         self.last_heartbeat = None
 
+    def stationary(self, stopped_after=0.):
+        with self.node.lock:
+            motion = self.node.odom_motion
+            since = self.node.odom_stationary_since
+            return bool(motion and motion[1] and since is not None
+                        and 0 <= time.monotonic() - motion[0] < .35
+                        and motion[0] - max(since, stopped_after) >= .5)
+
+    def safety_issue(self):
+        # Input freshness only. Obstacle handling belongs to the factory Nav2 stack.
+        with self.node.lock:
+            now = time.monotonic()
+            motion = self.node.odom_motion
+            if not motion or self.node.odom_pose is None or not 0 <= now - motion[0] < .35:
+                return "SAFETY_ODOM_UNAVAILABLE"
+            if not self.node.scans:
+                return "SAFETY_SCAN_UNAVAILABLE"
+            received, scan = self.node.scans[-1]
+            stamp = scan.header.stamp.sec * 10**9 + scan.header.stamp.nanosec
+            if not (0 <= now - received < 2 and
+                    0 <= self.node.get_clock().now().nanoseconds - stamp < 2_000_000_000):
+                return "SAFETY_SCAN_UNAVAILABLE"
+        return ""
+
     def heartbeat(self):
         with self.lock:
             self.last_heartbeat = time.monotonic()
@@ -40,7 +64,11 @@ class SingleGoal:
                 return "CANCELED", "OPERATOR_CANCEL"
             if not self.link_ok() or not self.client.server_is_ready():
                 return "FAILED", "NAV_OR_LINK_UNAVAILABLE"
+            issue = self.safety_issue()
+            if issue:
+                return "FAILED", issue
             goal = NavigateToPose.Goal()
+            # Leave behavior_tree empty to use the Point1 B route check and recovery tree.
             goal.pose.header.frame_id = "map"
             goal.pose.header.stamp = self.node.get_clock().now().to_msg()
             pose = goal.pose.pose
@@ -54,26 +82,43 @@ class SingleGoal:
         accepted_cancel = False
         next_filter_check = 0.0
         last_phase = None
+        next_query = 0.
+        unknown = False
         while True:
+            if not reason:
+                reason = self.safety_issue()
+                if not reason and cancellation.is_set():
+                    reason = "OPERATOR_CANCEL"
             if send is not None and send.done():
                 handle = send.result()
                 if not handle.accepted:
                     return "FAILED", "GOAL_REJECTED"
                 result = handle.get_result_async()
                 send = None
-            if recover and result is None and self.results.service_is_ready():
+            if ((recover or unknown) and result is None and time.monotonic() >= next_query
+                    and self.results.service_is_ready()):
                 req = NavigateToPose.Impl.GetResultService.Request()
                 req.goal_id = goal_id
                 result = self.results.call_async(req)
             if result is not None and result.done():
                 status = result.result().status
+                if status not in (GoalStatus.STATUS_CANCELED, GoalStatus.STATUS_SUCCEEDED,
+                                  GoalStatus.STATUS_ABORTED):
+                    # Reconcile only this UUID. Cancel acceptance never proves a terminal result.
+                    unknown = True
+                    reason = reason or "GOAL_RESULT_UNKNOWN"
+                    result = None
+                    next_query = time.monotonic() + 2.
+                    continue
+                if reason == "OPERATOR_CANCEL":
+                    return "CANCELED", reason
+                if reason:
+                    return "FAILED", reason
                 if status == GoalStatus.STATUS_CANCELED:
                     return "CANCELED", reason
                 if status == GoalStatus.STATUS_SUCCEEDED:
-                    return ("FAILED", reason) if reason == "KEEPOUT_FILTER_LOST" else ("SUCCEEDED", "")
-                if status == GoalStatus.STATUS_ABORTED:
-                    return "FAILED", "NAV_ABORTED"
-                return "UNCONFIRMED", "GOAL_RESULT_UNKNOWN"
+                    return "SUCCEEDED", ""
+                return "FAILED", "NAV_ABORTED"
             if not reason:
                 if cancellation.is_set():
                     reason = "OPERATOR_CANCEL"
@@ -103,6 +148,8 @@ class SingleGoal:
                     last_cancel = now
             current = ("CANCEL_ACCEPTED" if accepted_cancel else "CANCEL_REQUESTED") if reason else (
                 "NAV_EXECUTING" if result is not None else "WAITING_ACCEPTANCE")
+            if unknown:
+                current = "GOAL_RESULT_UNKNOWN"
             if current != last_phase:
                 phase(current)
                 last_phase = current

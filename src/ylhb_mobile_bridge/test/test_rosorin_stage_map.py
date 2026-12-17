@@ -23,18 +23,44 @@ def test_stage_map_preserves_last_selection_on_corrupt_download(tmp_path, monkey
                     width=2, height=2, pgmName="room.pgm", yamlName="room.yaml",
                     pgmSha256=hashlib.sha256(pgm).hexdigest(), yamlSha256=hashlib.sha256(yaml).hexdigest())
     parts = dict(manifest=json.dumps(manifest).encode(), yaml=yaml, pgm=pgm)
+    requests = []
 
     def fetch(request, **kwargs):
         assert request.get_header("Authorization") == "Bearer test-device-key"
-        return io.BytesIO(parts[request.full_url.split("/")[-1]])
+        part = request.full_url.split("/")[-1]
+        requests.append(part)
+        return io.BytesIO(parts[part])
 
     monkeypatch.setattr("rosorin_stage_map.urllib.request.urlopen", fetch)
     root = tmp_path / "navigation"
-    selected = stage_map(root, "map_room")
+    original = tmp_path / "mapping" / "save"
+    original.mkdir(parents=True)
+    saved_yaml, saved_pgm = original / "room.yaml", original / "room.pgm"
+    saved_yaml.write_bytes(yaml)
+    saved_pgm.write_bytes(pgm)
+    saved_maps = lambda asset: [(saved_yaml, saved_pgm)] if asset == "map_room" else []
+    selected = stage_map(root, "map_room", saved_maps)
     grid = struct.pack("<IIfddd", 2, 2, .05, 1, 2, 0) + bytes([255, 100, 100, 0])
     assert selected["gridSha256"] == hashlib.sha256(grid).hexdigest()
+    assert requests == ["manifest"]
+
+    saved_pgm.unlink()
+    requests.clear()
+    assert stage_map(root, "map_room", saved_maps) == selected
+    assert requests == ["manifest"]
+
+    staged_pgm = root / "map_room/room.pgm"
+    staged_pgm.write_bytes(b"corrupt cache")
+    requests.clear()
+    assert stage_map(root, "map_room", saved_maps) == selected
+    assert requests == ["manifest", "yaml", "pgm"]
+
+    saved_pgm.write_bytes(b"corrupt original")
+    staged_pgm.write_bytes(b"corrupt cache")
+    requests.clear()
     parts["pgm"] += b"changed"
     with pytest.raises(ValueError, match="MAP_FILE_MISMATCH"):
-        stage_map(root, "map_room")
+        stage_map(root, "map_room", saved_maps)
+    assert requests == ["manifest", "yaml", "pgm"]
     assert json.loads((root / "selected.json").read_bytes()) == selected
-    assert (root / "map_room/room.pgm").read_bytes() == pgm
+    assert staged_pgm.read_bytes() == b"corrupt cache"

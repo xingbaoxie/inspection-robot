@@ -16,6 +16,10 @@
 
 ## 车端部署与只读检查
 
+本地受管导航以 Point1 B 为基线，使用原厂二维雷达、EKF 里程计、IMU、Navfn 和 RotationShim + TEB。部署前须确认基础驱动已运行，容器内已有完整的 `/home/ubuntu/shared/rosorin-original-20261216a/navigation-point1-b`、行为树和路线检查插件。缺少依赖时拒绝加载，不回退到系统导航入口。旧版[雷达避障实验记录](../历史导航调试归档/15_历史避障实验文档/electric-power-inspection-robot/docs/ROSOrin雷达避障验收.md)仅供追溯。
+
+单点、巡检和返程使用 B 版默认行为树，可能触发清图、旋转和等待。平台检查里程计和雷达数据时效，结合 IMU 判断停稳，并在到点后复核定位和误差（0.10 m、0.35 rad）。这些检查不能替代独立的碰撞保护。带部署的导航会从冻结路线生成会话专用禁行区，普通地图直接加载 B 版。现场发布前须重新验收。
+
 在 MentorPi 容器中使用 `ubuntu` 用户，先加载厂商 ROS 工作空间。在独立工作空间构建共享包，确认适配器进程所在的 Python 环境可以导入 `ylhb_mobile_bridge`、`rclpy`、`cv_bridge`、`cv2`、Pillow 和 PyYAML。
 
 ```bash
@@ -25,7 +29,7 @@ source install/setup.bash
 python3 scripts/smoke_robot_platform_v1.py
 ```
 
-将 `scripts/rosorin_observer.py` 部署为 `/home/ubuntu/shared/rosorin-observer/observer.py`。同时将 `rosorin_mapping.py`、`rosorin_patrol.py`、`rosorin_single_goal.py`、`rosorin_stage_map.py`、`rosorin_keepout.py`、`rosorin_keepout.launch.py` 和 `generate_keepout_mask.py` 放到同一目录。设备环境中的厂商驱动和 Nav2 由现场维护。
+将 `scripts/rosorin_observer.py` 部署为 `/home/ubuntu/shared/rosorin-observer/observer.py`。同目录配套脚本为 `rosorin_mapping.py`、`rosorin_patrol.py`、`rosorin_single_goal.py`、`rosorin_route_plan.py`、`rosorin_stage_map.py`、`rosorin_stage_deployment.py`、`rosorin_keepout.py`、`rosorin_keepout.launch.py` 和 `generate_keepout_mask.py`。IMU 补偿由厂商外设启动链加载。
 
 在宿主机 `pi` 用户下，将 [rosorin-observer.service](deploy/rosorin-observer.service) 放入 `~/.config/systemd/user/`，临时联调也可放入 `$XDG_RUNTIME_DIR/systemd/user/`。持久配置放在 `~/.config/rosorin/observer.env`，`$XDG_RUNTIME_DIR/rosorin-observer.env` 可从现场覆盖。令牌文件须可由容器运行用户读取；设备令牌与现场作业令牌各自配置，实际值留在现场。
 
@@ -35,6 +39,7 @@ python3 scripts/smoke_robot_platform_v1.py
 | 建图与地图上传 | `ROSORIN_OPERATIONS_TOKEN_FILE`、`ROSORIN_MAPPING_DIR`、`YLHB_CLOUD_BASE_URL`、`YLHB_CLOUD_CA_FILE` |
 | 无现成驱动时从冷启动建图 | `ROSORIN_BRINGUP_PROFILE` 指向已核对型号、雷达、相机、HOST、MASTER 的现场 JSON |
 | 单点导航和失联保护 | `ROSORIN_SINGLE_GOAL_LINK_TIMEOUT_SEC` |
+| 旧观察环境 | 仍设置 `ROSORIN_NAV_EVALUATION=1` 时阻止启动。现场需保持只观察时请保留原版服务和脚本 |
 | 正式巡检与照片回传 | `ROSORIN_PATROL_ENABLED=true`、`YLHB_CLOUD_ENABLED=true`、持久目录 `ROSORIN_PATROL_STORE`，带拍照点时启用 `YLHB_INSPECTION_IMAGE_UPLOAD_ENABLED=true` |
 
 在现场空闲时停止已有的手工观察进程，再执行 `systemctl --user daemon-reload` 和 `systemctl --user start rosorin-observer`。只读检查使用 `systemctl --user status rosorin-observer` 和 `journalctl --user -u rosorin-observer`。默认监听回环地址。局域网测试车使用 HTTP 直连：设置 `ROSORIN_PREVIEW_HOST` 为车端局域网地址，清除 `ROSORIN_PREVIEW_CERT`、`ROSORIN_PREVIEW_KEY` 和 `YLHB_CLOUD_CA_FILE`，启用 `YLHB_CLOUD_ALLOW_HTTP=1`。管理端读取车端 HTTP 18086，`ROSORIN_HEARTBEAT_URL` 与 `YLHB_CLOUD_BASE_URL` 指向车端可达的管理端 HTTP 入口。用 `/live` 核对里程、雷达、IMU、RGB 的更新时间，用 `/preview.jpg` 检查新画面，以平台收到的新心跳判断在线。厂商建图或导航可独立运行。
@@ -61,18 +66,27 @@ python3 scripts/validate_route_safety.py \
 
 现场核对全局、局部 costmap 使用同一会话的禁行过滤器，`rosorin_mask_server` 与 `rosorin_filter_info` 均为 active，再检查代价地图和车体外廓。静态几何报告只覆盖输入校验，避让和停车用现场运动结果验收。
 
-## 11.93 的导航组件容器
+## Point1 B 版本管理
 
-11.93 的厂商导航入口配置使用 [导航组件容器](deploy/rosorin-nav2-container/CMakeLists.txt)。适用于当前 MentorPi 的 ROS 2 Humble、rclcpp_components 16.0.8 和启用 PhotoAtWaypoint 的配置。CMake 校验上游源码摘要，在 MentorPi 容器中从仓库根目录构建：
+[Point1 B 构建材料](deploy/rosorin-nav-point1-b)用于从指定 A 版一次性生成 B 版。脚本要求 B 目录不存在，且输入包括原始 A 版 `rosorin_mapping.py`。已有 B 版的车端不要重跑 `stage.sh`。本地合并后的业务脚本单独校验，禁止用它替换历史补丁输入或更新 `before.sha`、`after.sha`。
+
+## Nav2 组件容器
+
+厂商导航入口和管理端 Point1 B 均使用 ROS 2 Humble 的 `rclcpp_components` 包提供的 `component_container_isolated`。启动文件按包名解析可执行文件，无需另外构建或复制组件容器。TEB 工作线程补丁独立保留。
+
+在 MentorPi 中加载厂商工作空间后，可只读核对组件路径和执行权限。
 
 ```bash
-source /opt/ros/humble/setup.bash
-cmake -S deploy/rosorin-nav2-container -B build/rosorin-nav2-container -DCMAKE_BUILD_TYPE=Release
-cmake --build build/rosorin-nav2-container -j2
-readelf -d build/rosorin-nav2-container/component_container_isolated | grep libphoto_at_waypoint.so
+source /home/ubuntu/ros2_ws/install/setup.bash
+container="$(ros2 pkg prefix rclcpp_components)/lib/rclcpp_components/component_container_isolated"
+test -x "$container" && readlink -f "$container"
 ```
 
-现场配置通过 `/home/ubuntu/ros2_ws/src/navigation/launch/include/bringup.launch.py` 指向 `/home/ubuntu/shared/rosorin-observer/nav2-container-cfdb3b7/component_container_isolated`。只在导航空闲的部署窗口更换产物并保留原启动文件。静止验收核对地图摘要、Nav2 节点状态以及退出日志。需要回滚时，现场用备份的 `bringup.launch.py.original` 恢复厂商入口。厂商补丁随设备版本管理，发布前在现场核对兼容性。
+现场预期路径为 `/opt/ros/humble/lib/rclcpp_components/component_container_isolated`。退出导航后需同时检查平台恢复空闲和 Launch 日志中的进程退出结果。若出现 `SIGKILL` 或退出码 `-9`，即使平台已返回空闲，也应记录为异常退出。
+
+## 历史导航实验
+
+旧版定位、IMU 补偿、TEB 跟踪和停车距离补丁及操作记录已移至本地工作区的「历史导航调试归档/03_历史导航参数补丁」。归档独立于 Git 仓库。现有工程保留原厂 V7、点 1 A 版和 B 版部署材料，B 版的构建依赖 A 版输入。
 
 ## 验证与协议
 

@@ -168,11 +168,23 @@ def navigation_geometry(map_yaml_path, nav2_path):
     width, height, pixels = read_pgm(image_path(Path(map_yaml_path), metadata))
     nav2 = yaml.safe_load(Path(nav2_path).read_text(encoding="utf-8"))
     global_params = nav2["global_costmap"]["global_costmap"]["ros__parameters"]
-    controller_params = nav2["controller_server"]["ros__parameters"]
-    footprint = padded_footprint(
-        ast.literal_eval(global_params["footprint"]),
-        float(global_params.get("footprint_padding", 0.0)),
-    )
+    controller = nav2
+    shape = global_params
+    if "footprint" not in global_params:
+        # ROSOrin uses a circumscribed circle globally and a polygon locally.
+        teb = Path(nav2_path).with_name("teb.yaml" if Path(nav2_path).name == "params.yaml"
+                                        else "nav2_controller_teb.yaml")
+        controller = yaml.safe_load(teb.read_text(encoding="utf-8"))
+        shape = nav2["local_costmap"]["local_costmap"]["ros__parameters"]
+        if controller.get("local_costmap", nav2["local_costmap"]) != nav2["local_costmap"]:
+            raise ValueError("local costmap mismatch")
+        model = controller["controller_server"]["ros__parameters"]["FollowPath"]["footprint_model"]
+        if model["type"] != "polygon" or ast.literal_eval(model["vertices"]) != ast.literal_eval(shape["footprint"]):
+            raise ValueError("controller footprint mismatch")
+    controller_params = controller["controller_server"]["ros__parameters"]
+    footprint = padded_footprint(ast.literal_eval(shape["footprint"]), float(shape.get("footprint_padding", 0.0)))
+    if shape is not global_params and not float(global_params["robot_radius"]) >= max(math.hypot(*p) for p in footprint):
+        raise ValueError("global radius does not enclose padded footprint")
     goal_xy_tolerance = float(
         controller_params["goal_checker"]["xy_goal_tolerance"]
     )

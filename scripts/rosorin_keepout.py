@@ -53,7 +53,8 @@ def prepare(folder, deployment, selected, vendor, command):
     if width * height > 32_000_000:
         raise ValueError("KEEPOUT_MAP_TOO_LARGE")
     config = yaml.safe_load((vendor / "config/nav2_params.yaml").read_text())
-    radius = configured_radius(config)
+    # Keep the existing 22 cm exclusion margin when the factory planner uses a 10 cm radius.
+    radius = max(0.22, configured_radius(config))
     # Cover a cell intersecting a polygon even if its centre lies just outside.
     padding = {z["id"]: radius + z["mask_padding_m"] + res / math.sqrt(2) for z in zones}
     pixels = make_pixels(width, height, res, grid["origin"], zones, padding) if zones else bytes(width * height)
@@ -91,14 +92,8 @@ def prepare(folder, deployment, selected, vendor, command):
     base = adapt(includes / "navigation_base.launch.py", [("parameters=[controller_param]", f"parameters=[{str(folder/'teb.yaml')!r}]")])
     bringup = adapt(includes / "bringup.launch.py", [
         ("os.path.join(navigation_package_path, 'launch/include/navigation_base.launch.py')", repr(base))])
-    if command[2] == "navigation":
-        entry = adapt(vendor / "launch/navigation.launch.py", [
-            ("os.path.join(navigation_package_path, 'launch/include/bringup.launch.py')", repr(bringup)),
-            ("os.path.join(navigation_package_path, 'config', 'nav2_params.yaml')", repr(str(folder / "params.yaml")))])
-        args = command[4:]
-    else:
-        entry = bringup
-        args = [a for a in command[3:] if not a.startswith("params_file:=")] + ["params_file:=" + str(folder / "params.yaml")]
+    entry = bringup
+    args = [a for a in command[3:] if not a.startswith("params_file:=")] + ["params_file:=" + str(folder / "params.yaml")]
     mask = b"".join(pixels[i:i + width] for i in range(len(pixels) - width, -1, -width))
     geometry = struct.pack("<IIfddd", width, height, res, *grid["origin"])
     binding = dict(maskSha=hashlib.sha256(geometry + mask).hexdigest(), routeSha=digest, topic=topic, zones=len(zones), configuredEnvelopeM=radius, entry=entry, arguments=args)

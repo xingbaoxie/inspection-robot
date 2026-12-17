@@ -506,7 +506,7 @@ def test_moving_image_longest_edge_is_resized_but_arrival_jpeg_is_unchanged():
     assert arrival == original
 
 
-def test_deployment_hashes_raw_route_and_publishes_next_local_route(tmp_path):
+def test_deployment_hashes_raw_route_and_publishes_next_local_route(tmp_path, monkeypatch):
     maps_dir = tmp_path / 'maps'
     maps_dir.mkdir()
     pgm = b'P5\n2 1\n255\n\x00\xff'
@@ -569,12 +569,18 @@ def test_deployment_hashes_raw_route_and_publishes_next_local_route(tmp_path):
         'pgmName': 'cloud_map.pgm',
     }
     store = DeploymentStore(tmp_path / 'platform', maps_dir / 'my_map')
+    client = PlatformCloudClient(store, None, 'robot-1', 'boot-1')
+    yaml_bytes = b'image: cloud_map.pgm\nresolution: 0.05\norigin: [0, 0, 0]\n'
+    requests = []
 
-    result = store.install(
-        'deployment-1', manifest, route_bytes,
-        b'image: cloud_map.pgm\nresolution: 0.05\norigin: [0, 0, 0]\n',
-        pgm,
-    )
+    def fetch(method, path, *, binary=False):
+        part = path.rsplit('/', 1)[-1]
+        requests.append(part)
+        return {'manifest': manifest, 'route': route_bytes, 'yaml': yaml_bytes, 'pgm': pgm}[part]
+
+    monkeypatch.setattr(client, '_request', fetch)
+    result = client.download_deployment('deployment-1', local_map=lambda _: (yaml_bytes, pgm))
+    assert requests == ['manifest', 'route']
 
     deployment_route = Path(result['routePath'])
     assert hashlib.sha256(deployment_route.read_bytes()).hexdigest() == route_hash
@@ -585,11 +591,9 @@ def test_deployment_hashes_raw_route_and_publishes_next_local_route(tmp_path):
     assert local_route['map']['image'] == 'my_map.pgm'
     validate_route_map_binding(local_route, maps_dir / 'my_map.yaml')
 
-    assert store.install(
-        'deployment-1', manifest, route_bytes,
-        b'image: cloud_map.pgm\nresolution: 0.05\norigin: [0, 0, 0]\n',
-        pgm,
-    )['idempotent'] is True
+    requests.clear()
+    assert client.download_deployment('deployment-1')['idempotent'] is True
+    assert requests == ['manifest', 'route', 'yaml', 'pgm']
     assert not (maps_dir / 'route_patrol_003.json').exists()
 
 

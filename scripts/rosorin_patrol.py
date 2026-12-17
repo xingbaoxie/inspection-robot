@@ -104,6 +104,8 @@ class RosorinPatrol:
             if kind not in allowed or state["mode"] not in allowed[kind] or state.get("control"):
                 raise PlatformStoreError("CONTROL_CONFLICT", "control incompatible with current execution", 409)
             if kind == "RESUME":
+                if state.get("goal") or self.ops.single_goal.safety_issue() or not self.ops.single_goal.stationary():
+                    raise PlatformStoreError("RESUME_BLOCKED", "goal unresolved or safety unavailable", 409)
                 mode = self.check_map(self.store.deployment(cmd["deploymentId"]))
                 if mode["sessionId"] != state["session"] or not self.ops.single_goal.link_ok():
                     raise PlatformStoreError("SESSION_CHANGED", "navigation session or link changed", 409)
@@ -117,6 +119,9 @@ class RosorinPatrol:
         pending = self.ops.goal_cancellations.get(state.get("goal"))
         if pending:
             pending.set()
+        elif state.get("goal") and self.ops.result(state["goal"], state["owner"])["state"] == "UNCONFIRMED":
+            row = self.ops.db.execute("SELECT body FROM operations WHERE id=?", (state["goal"],)).fetchone()
+            self.ops.start_goal_worker(state["goal"], json.loads(row["body"])["params"], recover=True)
 
     def interrupt(self, reason, capture_failed=False):
         state = self.state
@@ -139,17 +144,18 @@ class RosorinPatrol:
                 result = self.ops.result(goal, state["owner"])
                 if result["state"] == "UNCONFIRMED":
                     self.cancel_goal(state)
-                    if state.get("error") != "STOP_UNCONFIRMED" or control:
-                        self.interrupt("STOP_UNCONFIRMED")
+                    if state.get("error") != "STOP_UNCONFIRMED":
+                        self.save({**state, "mode": "paused", "error": "STOP_UNCONFIRMED"},
+                                  "route_interrupted", payload={"reason": "STOP_UNCONFIRMED", "target_index": state["index"]})
                     return
                 if result["state"] == "RUNNING":
                     if control or expired or lost or self.recovering:
                         self.cancel_goal(state)
                     return
-                reached = result["state"] == "SUCCEEDED"
+                reached = result["state"] == "SUCCEEDED" and not (control or self.recovering or lost or expired)
                 state = {**state, "goal": None}
                 if reached:
-                    state.update(phase="arrived", reachedAt=time.time(), readyAt=time.monotonic(),
+                    state.update(phase="arrived", capturePending=False, reachedAt=time.time(), readyAt=time.monotonic(),
                                  stoppedStamp=self.ops.node.get_clock().now().nanoseconds)
                     if state["index"] < len(state["points"]):
                         point = state["points"][state["index"]]
@@ -158,8 +164,15 @@ class RosorinPatrol:
                         self.save(state)
                 else:
                     self.save({**state, "phase": "next"})
-                    if result["reason"] == "KEEPOUT_FILTER_LOST":
-                        self.interrupt("KEEPOUT_FILTER_LOST")
+                    if not control and state.get("error") == "STOP_UNCONFIRMED":
+                        # The interruption was already recorded while evidence was missing.
+                        self.save({**self.state, "error": result["reason"] or "STOP_CONFIRMATION_DELAYED"})
+                        return
+                    if not control and (result["reason"] or "").startswith(
+                            ("KEEPOUT_", "SAFETY_", "NAV_ARRIVAL_", "STOP_", "PROCESS_RESTARTED",
+                             "GOAL_RESULT_UNKNOWN", "LOCALIZATION_", "AMCL_", "SESSION_CHANGED", "MAP_CHANGED",
+                             "ROBOT_NOT_STATIONARY", "NAV_OR_LINK_UNAVAILABLE")):
+                        self.interrupt(result["reason"])
                         return
                     if not (control or lost or self.recovering or result["reason"] == "PLATFORM_LINK_LOST"):
                         self.goal_failed("GOAL_TIMEOUT" if expired else result["reason"] or "GOAL_FAILED")
@@ -169,7 +182,7 @@ class RosorinPatrol:
                         self.interrupt("PLATFORM_LINK_LOST")
                         return
             state = self.state
-            if self.recovering or (lost and state["mode"] == "running" and not control):
+            if (self.recovering or (lost and state["mode"] == "running")) and not (control and control["type"] == "CANCEL"):
                 self.recovering = False
                 if state["mode"] == "running" or control:
                     self.interrupt("RESTART_OR_LINK_LOSS")
@@ -181,11 +194,17 @@ class RosorinPatrol:
                 mode, event = statuses[kind]
                 if kind == "RESUME":
                     current = self.check_map(self.store.deployment(control["deploymentId"]))
+                    issue = self.ops.single_goal.safety_issue()
+                    if issue or not self.ops.single_goal.stationary():
+                        self.interrupt(issue or "ROBOT_NOT_STATIONARY")
+                        return
                     if lost or current["sessionId"] != state["session"]:
                         self.interrupt("SESSION_OR_LINK_CHANGED")
                         return
                 if kind == "RESUME" and state["phase"] in ("arrived", "wait_cycle"):
-                    state = {**state, "readyAt": time.monotonic(), "reachedAt": time.time()}
+                    state = {**state, "readyAt": time.monotonic(), "reachedAt": time.time(), "capturePending": False}
+                if kind == "CANCEL":
+                    self.recovering = False
                 self.save({**state, "mode": mode, "control": None, "error": ""} if kind != "CANCEL" else {},
                           event, control, "APPLIED")
                 return
@@ -203,7 +222,7 @@ class RosorinPatrol:
                 op = str(uuid4())
                 params = self.goal_params(state, point)
                 # Persist intent first. A restart reconciles the UUID and never resends blindly.
-                self.save({**state, "goal": op, "deadline": time.monotonic() + route.get("goal_timeout_sec", 120)})
+                self.save({**state, "goal": op, "goalRevision": params["revision"], "deadline": time.monotonic() + route.get("goal_timeout_sec", 120)})
                 try:
                     self.ops.submit(op, state["owner"], {"kind": "NAV_GOAL", "params": params}, patrol=True)
                 except Exception:
@@ -213,8 +232,18 @@ class RosorinPatrol:
             if not home:
                 if time.monotonic() - state["readyAt"] < point.get("task_duration_sec", 0):
                     return
+                # Recheck the original target after dwell, including after takeover/resume.
+                params = {**point["pose"], "sessionId": state["session"], "revision": state.get("goalRevision")}
+                status, reason = self.ops.check_arrival(point["id"], params)
+                if status != "SUCCEEDED":
+                    self.interrupt(reason)
+                    return
                 evidence = {}
                 if point.get("capture_photo"):
+                    if not state.get("capturePending"):
+                        self.save({**state, "capturePending": True,
+                                   "stoppedStamp": self.ops.node.get_clock().now().nanoseconds})
+                        return
                     try:
                         evidence = self.capture(state, point, self.images)
                     except Exception as exc:

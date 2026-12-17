@@ -1,4 +1,4 @@
-"""Stage a site map from the authenticated device API and atomically select its version."""
+"""Verify and stage a platform map, reusing matching local files when available."""
 import hashlib
 import io
 import json
@@ -15,7 +15,25 @@ from PIL import Image
 import yaml
 
 
-def stage_map(root, asset_id):
+YAML_LIMIT = 1024 * 1024
+PGM_LIMIT = 100 * 1024 * 1024
+
+
+def matching_files(paths, asset):
+    files = []
+    for path, kind, limit in zip(paths, ("yaml", "pgm"), (YAML_LIMIT, PGM_LIMIT)):
+        try:
+            with path.open("rb") as handle:
+                data = handle.read(limit + 1)
+        except OSError:
+            return None
+        if len(data) > limit or hashlib.sha256(data).hexdigest() != asset[kind + "Sha256"]:
+            return None
+        files.append(data)
+    return files[0], files[1]
+
+
+def stage_map(root, asset_id, saved_maps=None, log=None):
     if not re.fullmatch(r"map_[a-zA-Z0-9_]+", asset_id):
         raise ValueError("INVALID_MAP_ID")
     base = os.environ["YLHB_CLOUD_BASE_URL"].rstrip("/")
@@ -36,8 +54,28 @@ def stage_map(root, asset_id):
     asset = json.loads(fetch("manifest", 65536))
     if asset.get("id") != asset_id or not asset.get("filesReady") or asset.get("status") != "AVAILABLE":
         raise ValueError("MAP_NOT_READY")
-    raw = fetch("yaml", 1024 * 1024)
-    pgm = fetch("pgm", 100 * 1024 * 1024)
+    image_name = asset["pgmName"]
+    if Path(image_name).name != image_name or not image_name.lower().endswith(".pgm"):
+        raise ValueError("UNSUPPORTED_MAP_FORMAT")
+    directory = root / asset_id
+    cache_paths = (directory / "navigation_map.yaml", directory / image_name)
+    files = matching_files(cache_paths, asset)
+    source = "navigation_cache"
+    legacy_yaml = asset["yamlName"]
+    if not files and legacy_yaml != cache_paths[0].name and re.fullmatch(r"[\w-]+\.yaml", legacy_yaml, re.ASCII):
+        files = matching_files((directory / legacy_yaml, cache_paths[1]), asset)
+    if not files and saved_maps:
+        source = "mapping_save"
+        for paths in saved_maps(asset_id):
+            files = matching_files(paths, asset)
+            if files:
+                break
+    if files:
+        raw, pgm = files
+    else:
+        source = "platform_download"
+        raw = fetch("yaml", YAML_LIMIT)
+        pgm = fetch("pgm", PGM_LIMIT)
     if hashlib.sha256(raw).hexdigest() != asset["yamlSha256"] or hashlib.sha256(pgm).hexdigest() != asset["pgmSha256"]:
         raise ValueError("MAP_FILE_MISMATCH")
     meta = yaml.safe_load(raw)
@@ -66,7 +104,6 @@ def stage_map(root, asset_id):
                     gridSha256=hashlib.sha256(geometry + pixels.translate(bytes(lookup))).hexdigest())
     root.mkdir(parents=True, exist_ok=True)
     # Existing saved versions used their own basename. Keep them readable while selecting.
-    directory = root / asset_id
     directory.mkdir(exist_ok=True)
     for path, data in [(directory/image_name, pgm), (directory/"navigation_map.yaml", raw),
                        (root/"selected.json", json.dumps(selected).encode())]:
@@ -79,4 +116,6 @@ def stage_map(root, asset_id):
                 Path(tmp.name).unlink(missing_ok=True)
                 raise
         os.replace(tmp.name, path)
+    if log:
+        log(f"map staged asset_id={asset_id} source={source}")
     return selected

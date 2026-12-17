@@ -14,6 +14,14 @@ import time
 from uuid import UUID
 
 
+FACTORY_NAV = Path("/home/ubuntu/shared/rosorin-original-20261216a/navigation-point1-b")
+FACTORY_BRINGUP = FACTORY_NAV / "launch/include/bringup.launch.py"
+
+# Platform arrival checks are independent of Nav2 controller tolerances.
+GOAL_DISTANCE_M = 0.10
+GOAL_HEADING_RAD = 0.35
+
+
 class OperationError(Exception):
     def __init__(self, status, reason):
         self.status = status
@@ -46,10 +54,23 @@ def group_has_live_members(pgid):
 
 class MappingOperations:
     def __init__(self, node, root, token, uploader, single_goal=None):
+        from nav2_msgs.srv import ManageLifecycleNodes
+
         self.node = node
+        self.shutdown_clients = {
+            name: node.create_client(ManageLifecycleNodes, f"/{name}/manage_nodes")
+            for name in ("lifecycle_manager_navigation", "lifecycle_manager_localization",
+                         "rosorin_filter_lifecycle")
+        }
         self.single_goal = single_goal
+        if os.getenv("ROSORIN_NAV_EVALUATION") == "1":
+            raise RuntimeError("Legacy observation-only environment is incompatible with Point1 B")
         self.goal_cancellations = {}
         self.patrol_active = False
+        self.plans = None
+        if single_goal:
+            from rosorin_route_plan import RoutePlans
+            self.plans = RoutePlans(self)
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.token = token
@@ -67,6 +88,8 @@ class MappingOperations:
             self.db.execute("ALTER TABLE session ADD COLUMN kind TEXT NOT NULL DEFAULT 'MAP_START'")
         if "binding" not in {r["name"] for r in self.db.execute("PRAGMA table_info(session)")}:
             self.db.execute("ALTER TABLE session ADD COLUMN binding TEXT")
+        if "terminal" not in {r["name"] for r in self.db.execute("PRAGMA table_info(operations)")}:
+            self.db.execute("ALTER TABLE operations ADD COLUMN terminal TEXT")
         interrupted = self.db.execute("SELECT * FROM operations WHERE state IN ('RUNNING','UNCONFIRMED')").fetchall()
         self.db.execute("UPDATE operations SET state='FAILED',reason='INTERRUPTED' WHERE state='RUNNING'")
         for row in interrupted:
@@ -146,13 +169,21 @@ class MappingOperations:
                     or self.node.count_publishers("/imu") != 1
                     or self.node.health()["topics"].get("/imu", {}).get("ageMs", 99999) > 2000):
                 raise OperationError(409, "BASE_NOT_READY")
-            nav = "/home/ubuntu/ros2_ws/src/navigation"
-            return ["ros2", "launch", nav + "/launch/include/bringup.launch.py",
+            params = FACTORY_NAV / "config/nav2_params.yaml"
+            if not all(p.is_file() for p in (FACTORY_BRINGUP, params,
+                                              FACTORY_BRINGUP.with_name("navigation_base.launch.py"),
+                                              FACTORY_BRINGUP.with_name("localization.launch.py"),
+                                              FACTORY_NAV / "config/nav2_controller_teb.yaml",
+                                              FACTORY_NAV / "lib/librosorin_route_check_bt_node.so",
+                                              FACTORY_NAV / "config/behavior_trees/navigate_to_pose_without_backup.xml")):
+                raise OperationError(409, "FACTORY_NAV_MISSING")
+            return ["ros2", "launch", str(FACTORY_BRINGUP),
                     "map:=" + str(prefix.with_suffix(".yaml")),
-                    "params_file:=" + nav + "/config/nav2_params.yaml", "use_teb:=true"]
+                    "params_file:=" + str(params), "use_teb:=true", "use_sim_time:=false", "autostart:=true"]
         if self.node.count_publishers("/imu"):
             raise OperationError(409, "BASE_PARTIALLY_ACTIVE")
-        return ["ros2", "launch", "navigation", "navigation.launch.py", "map:=" + str(prefix)]
+        # Never fall back to the installed stack or start a second set of drivers.
+        raise OperationError(409, "BASE_NOT_READY")
 
     def launch_command(self):
         # Refuse to start a second driver when the former launch exited only partially.
@@ -177,13 +208,27 @@ class MappingOperations:
 
     def summary(self, operator):
         with self.lock:
-            state = self.status()
+            running = self.db.execute("SELECT json_extract(body,'$.kind') AS kind FROM operations "
+                                      "WHERE state='RUNNING' LIMIT 1").fetchone()
+            transition = {"MAP_START": "STARTING_MAPPING", "MAP_STOP": "STOPPING_MAPPING",
+                          "NAV_STOP": "STOPPING_NAVIGATION"}.get(running["kind"]) if running else None
+            state = dict(sessionId="", mode=transition, ready=False) if transition else self.status()
             row = self.db.execute("SELECT id FROM operations WHERE operator=? ORDER BY updated DESC LIMIT 1",
                                   (operator,)).fetchone()
             state["patrolActive"] = self.patrol_active
+            with self.node.lock:
+                motion = self.node.odom_motion
+                since = self.node.odom_stationary_since
+                state["stationary"] = bool(motion and motion[1] and since is not None
+                                           and time.monotonic() - motion[0] < .35 and motion[0] - since >= .5)
+                state["liveRevision"] = self.node.map_revision
             state["singleGoalEnabled"] = self.single_goal is not None and not self.patrol_active
             if self.single_goal:
+                issue = self.single_goal.safety_issue()
+                state["safety"] = dict(ready=not issue, reason=issue)
                 state["goalWindow"] = str(time.monotonic_ns())
+                if self.plans:
+                    self.plans.describe(state)
             if state.get("keepout"):
                 state["filterReady"] = self.filter_ready(state["keepout"])
             state["navigationMap"] = self.navigation_asset()
@@ -219,6 +264,10 @@ class MappingOperations:
         if not operator or not isinstance(body, dict):
             raise OperationError(422, "INVALID_REQUEST")
         kind, params = body.get("kind"), body.get("params")
+        if kind == "NAV_PREVIEW" and isinstance(params, dict):
+            if patrol or not self.plans:
+                raise OperationError(409, "PLANNER_NOT_READY")
+            return self.plans.preview(op_id, operator, params)
         if kind not in ("MAP_STAGE", "MAP_START", "MAP_STOP", "MAP_SAVE", "MAP_LOAD", "NAV_STOP", "SET_INITIAL_POSE", "NAV_GOAL", "NAV_CANCEL") or not isinstance(params, dict):
             raise OperationError(422, "INVALID_OPERATION")
         fields = {"MAP_STAGE": {"mapAssetId"}, "MAP_LOAD": {"mapAssetId"}, "NAV_STOP": {"sessionId"}, "MAP_START": set(), "MAP_STOP": {"sessionId"}, "MAP_SAVE": {"sessionId", "name"}}
@@ -250,6 +299,8 @@ class MappingOperations:
                     self.db.execute("UPDATE operations SET state='UPLOADING',task=?,reason='' WHERE id=?", (task, op_id))
                     self.db.commit()
                 return self.result(op_id, operator)
+            if self.plans and self.plans.pending and kind not in ("NAV_CANCEL", "NAV_STOP"):
+                raise OperationError(409, "OPERATION_BUSY")
             if self.patrol_active and not patrol:
                 raise OperationError(409, "PATROL_IN_PROGRESS")
             if kind == "NAV_CANCEL":
@@ -262,11 +313,14 @@ class MappingOperations:
                 pending_cancel = self.goal_cancellations.get(params["goalId"])
                 if pending_cancel:
                     pending_cancel.set()
+                elif target["state"] == "UNCONFIRMED" and self.single_goal:
+                    self.start_goal_worker(target["id"], json.loads(target["body"])["params"], recover=True)
+                    self.goal_cancellations[target["id"]].set()
                 self.db.execute("INSERT INTO operations(id,operator,body,state,updated) VALUES(?,?,?,'LINKED',?)",
                                 (op_id, operator, encoded, time.time()))
                 self.db.commit()
                 return self.result(op_id, operator)
-            if self.db.execute("SELECT 1 FROM operations WHERE state='RUNNING'").fetchone():
+            if self.db.execute("SELECT 1 FROM operations WHERE state IN ('RUNNING','UNCONFIRMED')").fetchone():
                 raise OperationError(409, "OPERATION_BUSY")
             state = self.status()
             if kind in ("MAP_STAGE", "MAP_START", "MAP_LOAD"):
@@ -289,10 +343,7 @@ class MappingOperations:
                 if kind == "NAV_GOAL":
                     if self.single_goal is None:
                         raise OperationError(409, "SINGLE_GOAL_DISABLED")
-                    if self.db.execute("SELECT 1 FROM operations WHERE state='UNCONFIRMED' AND json_extract(body,'$.params.sessionId')=?",
-                                       (params["sessionId"],)).fetchone():
-                        raise OperationError(409, "GOAL_RESULT_UNKNOWN")
-                    self.validate_goal(state, params)
+                    self.validate_goal(state, params, manual=not patrol)
                 if kind == "SET_INITIAL_POSE":
                     self.validate_pose(state, params)
                 if kind == "NAV_STOP" and state["mode"] != "MANAGED_NAVIGATION":
@@ -305,12 +356,17 @@ class MappingOperations:
                             (op_id, operator, encoded, time.time()))
             self.db.commit()
             if kind == "NAV_GOAL":
-                self.start_goal_worker(op_id, params)
+                self.start_goal_worker(op_id, params, manual=not patrol)
             else:
                 threading.Thread(target=self.run, args=(op_id, operator, kind, params), daemon=True).start()
             return self.result(op_id, operator)
 
-    def validate_goal(self, state, params):
+    def validate_goal(self, state, params, manual=False):
+        issue = self.single_goal.safety_issue()
+        if issue:
+            raise OperationError(409, issue)
+        if not self.single_goal.stationary():
+            raise OperationError(409, "ROBOT_NOT_STATIONARY")
         window = params["goalWindow"]
         if (not re.fullmatch(r"[0-9]{1,20}", window)
                 or not 0 <= time.monotonic_ns() - int(window) <= 10_000_000_000):
@@ -319,6 +375,10 @@ class MappingOperations:
         if state.get("keepout") and not self.filter_ready(state["keepout"]):
             raise OperationError(409, "KEEPOUT_NOT_READY")
         live = self.node.live(self.node.map_revision)
+        if live["revision"] != params["revision"]:
+            raise OperationError(409, "MAP_CHANGED")
+        if live["navigation"]["localizationIssue"]:
+            raise OperationError(409, live["navigation"]["localizationIssue"])
         lifecycle = live["navigation"]["lifecycle"]
         if (not self.single_goal.link_ok() or not self.single_goal.client.server_is_ready()
                 or not live["pose"] or not live["scan"] or not live["navigation"]["amclStamp"]
@@ -333,47 +393,92 @@ class MappingOperations:
             return False
         return self.node.mask_matches(binding)
 
-    def start_goal_worker(self, op_id, params, recover=False):
+    def start_goal_worker(self, op_id, params, recover=False, manual=False):
         cancellation = threading.Event()
         self.goal_cancellations[op_id] = cancellation
-        threading.Thread(target=self.track_goal, args=(op_id, params, cancellation, recover), daemon=True).start()
+        threading.Thread(target=self.track_goal, args=(op_id, params, cancellation, recover, manual), daemon=True).start()
 
-    def track_goal(self, op_id, params, cancellation, recover):
-        def update(state, reason):
+    def check_arrival(self, op_id, params):
+        issue = self.single_goal.safety_issue()
+        if issue:
+            return "FAILED", issue
+        session = self.status()
+        if (session.get("sessionId") != params["sessionId"] or not session.get("ready")
+                or session.get("mode") != "MANAGED_NAVIGATION"):
+            return "FAILED", "NAV_ARRIVAL_SESSION_CHANGED"
+        if session.get("keepout") and not self.filter_ready(session["keepout"]):
+            return "FAILED", "KEEPOUT_FILTER_LOST"
+        live = self.node.live(params["revision"])
+        pose = live["pose"]
+        if (live["navigation"]["localizationIssue"] or live["revision"] != params["revision"] or not pose
+                or not all(math.isfinite(pose[k]) for k in ("x", "y", "yaw"))):
+            return "FAILED", "NAV_ARRIVAL_POSE_UNAVAILABLE"
+        if not self.single_goal.stationary():
+            return "FAILED", "NAV_ARRIVAL_NOT_STATIONARY"
+        distance = math.hypot(pose["x"] - params["x"], pose["y"] - params["y"])
+        yaw = pose["yaw"] - params["yaw"]
+        heading = abs(math.atan2(math.sin(yaw), math.cos(yaw)))
+        self.node.get_logger().info(
+            f"goal_arrival id={op_id} target=({params['x']:.3f},{params['y']:.3f},{params['yaw']:.3f}) "
+            f"pose=({pose['x']:.3f},{pose['y']:.3f},{pose['yaw']:.3f}) distance_m={distance:.3f} "
+            f"heading_error_deg={math.degrees(heading):.1f}"
+        )
+        if distance > GOAL_DISTANCE_M or heading > GOAL_HEADING_RAD:
+            return "FAILED", f"NAV_ARRIVAL_OUTSIDE_TOLERANCE:{distance:.3f},{math.degrees(heading):.1f}"
+        return "SUCCEEDED", ""
+
+    def track_goal(self, op_id, params, cancellation, recover, manual=False):
+        def update(state, reason, *, terminal=None, pending=False):
             with self.lock:
-                self.db.execute("UPDATE operations SET state=?,reason=?,updated=? WHERE id=?",
-                                (state, reason, time.time(), op_id))
-                if state != "RUNNING":
+                self.db.execute("UPDATE operations SET state=?,reason=?,updated=?,terminal=COALESCE(?,terminal) WHERE id=?",
+                                (state, reason, time.time(), terminal, op_id))
+                if state != "RUNNING" and not pending:
                     self.goal_cancellations.pop(op_id, None)
                 self.db.commit()
         if not recover:
             try:
                 with self.lock:
-                    self.validate_goal(self.status(), params)
+                    self.validate_goal(self.status(), params, manual=manual)
             except Exception as exc:
                 update("FAILED", str(exc)[:240])
                 return
         with self.lock:
             session = self.db.execute("SELECT binding FROM session WHERE id=?", (params["sessionId"],)).fetchone()
             binding = json.loads(session["binding"] or "null") if session else None
+            stored = self.db.execute("SELECT terminal FROM operations WHERE id=?", (op_id,)).fetchone()["terminal"]
+
+        def progress(value):
+            update("UNCONFIRMED" if value == "GOAL_RESULT_UNKNOWN" else "RUNNING", value, pending=True)
+
         try:
-            state, reason = self.single_goal.execute(op_id, params, cancellation,
-                                                     lambda value: update("RUNNING", value), recover,
-                                                     (lambda: self.filter_ready(binding)) if binding else None)
+            if stored:
+                # Nav2 may have discarded the result by restart. Never replay the motion.
+                state, reason = json.loads(stored)
+            else:
+                state, reason = self.single_goal.execute(
+                    op_id, params, cancellation, progress, recover,
+                    (lambda: self.filter_ready(binding)) if binding else None)
             if state in ("SUCCEEDED", "CANCELED", "FAILED") and reason not in ("GOAL_REJECTED", "NAV_OR_LINK_UNAVAILABLE"):
-                update("RUNNING", "WAITING_STOP_OBSERVATION")
+                update("RUNNING", "WAITING_STOP_OBSERVATION", terminal=json.dumps([state, reason]))
                 terminal = time.monotonic()
-                for _ in range(50):
-                    with self.node.lock:
-                        since = self.node.odom_stationary_since
-                        motion = self.node.odom_motion
-                    if (since is not None and motion and time.monotonic() - motion[0] < 0.35
-                            and motion[0] - max(terminal, since) >= 0.5):
+                timed_out = False
+                while True:
+                    if self.single_goal.stationary(terminal):
                         break
+                    if not timed_out and time.monotonic() - terminal >= 5:
+                        # Keep the operation and cancel handle alive until fresh stop evidence.
+                        timed_out = True
+                        update("UNCONFIRMED", "STOP_UNCONFIRMED", pending=True)
                     time.sleep(0.1)
-                else:
-                    reason = (reason + " " if reason else "") + "STOP_UNCONFIRMED"
-                    state = "UNCONFIRMED"
+                if recover or timed_out:
+                    state, reason = "FAILED", (reason if reason.startswith("SAFETY_") else
+                                               ("PROCESS_RESTARTED:" if recover else "STOP_CONFIRMATION_DELAYED:") + reason)
+                elif state == "SUCCEEDED":
+                    if cancellation.is_set():
+                        state, reason = "CANCELED", "OPERATOR_CANCEL"
+                    else:
+                        with self.lock:
+                            state, reason = self.check_arrival(op_id, params)
         except Exception as exc:
             state, reason = "UNCONFIRMED", str(exc)[:240]
         update(state, reason)
@@ -385,6 +490,140 @@ class MappingOperations:
             raise OperationError(409, "SESSION_CHANGED")
         self.node.validate_initial_pose(params)
 
+    def saved_maps(self, asset_id):
+        tasks = {row["task_id"] for row in self.uploader.store.map_uploads_for_cleanup()
+                 if row.get("map_asset_id") == asset_id}
+        if not tasks:
+            return
+        with self.lock:
+            rows = self.db.execute("SELECT id, task, body FROM operations WHERE task != '' "
+                                   "AND json_extract(body,'$.kind')='MAP_SAVE' ORDER BY updated DESC").fetchall()
+        for row in rows:
+            if row["task"] in tasks:
+                name = json.loads(row["body"])["params"]["name"]
+                prefix = self.root / row["id"] / name
+                yield prefix.with_suffix(".yaml"), prefix.with_suffix(".pgm")
+
+    def deployment_map_files(self, selected, manifest):
+        from rosorin_stage_map import matching_files
+
+        if (manifest.get("mapAssetId") != selected["assetId"]
+                or manifest.get("mapImageSha256") != selected["pgmSha256"]):
+            raise OperationError(409, "KEEPOUT_VERSION_MISMATCH")
+        image = selected.get("image", selected["name"] + ".pgm")
+        if image != manifest.get("pgmName"):
+            return None
+        directory = self.root.parent / "navigation" / selected["assetId"]
+        files = matching_files((directory / (selected["name"] + ".yaml"), directory / image), selected)
+        if not files:
+            raise OperationError(409, "MAP_FILE_MISMATCH")
+        return files
+
+    def shutdown_navigation(self, pid, session_id, keepout):
+        """Run on the operation worker. Only the observer executor services futures."""
+        from nav2_msgs.srv import ManageLifecycleNodes
+
+        log = self.node.get_logger()
+        managers = ["lifecycle_manager_navigation", "lifecycle_manager_localization"]
+        if keepout:
+            managers.append("rosorin_filter_lifecycle")
+        # These services are global. Do not address another launch or ambiguous servers.
+        self.node.update_launches()
+        if {item["pid"] for item in self.node.health()["launches"]} != {pid}:
+            raise RuntimeError("AMBIGUOUS_LAUNCH")
+        deadline = time.monotonic() + 7
+        for name in managers:
+            stage = time.monotonic()
+            client = self.shutdown_clients[name]
+            if (not client.wait_for_service(timeout_sec=.5)
+                    or self.node.get_node_names_and_namespaces().count((name, "/")) != 1):
+                raise RuntimeError(f"{name} unavailable or ambiguous")
+            if process_key(pid) != session_id or os.getpgid(pid) != pid:
+                raise RuntimeError("OWNER_CHANGED")
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"{name} shutdown budget exhausted")
+            request = ManageLifecycleNodes.Request(command=ManageLifecycleNodes.Request.SHUTDOWN)
+            future = client.call_async(request)
+            while not future.done():
+                if time.monotonic() >= deadline:
+                    client.remove_pending_request(future)
+                    raise RuntimeError(f"{name} shutdown timeout")
+                time.sleep(.025)
+            if not future.result().success:
+                raise RuntimeError(f"{name} shutdown rejected")
+            log.info(f"nav_stop pid={pid} manager={name} acknowledged_s={time.monotonic()-stage:.3f}")
+
+    def stop_session(self, session_id, operator, navigation, *, failed_load=False):
+        started = time.monotonic()
+        with self.lock:
+            row = self.db.execute("SELECT * FROM session WHERE id=? AND operator=? AND kind=?",
+                                  (session_id, operator, "MAP_LOAD" if navigation else "MAP_START")).fetchone()
+            if not row or process_key(row["pid"]) != row["id"] or os.getpgid(row["pid"]) != row["pid"]:
+                raise RuntimeError("OWNER_CHANGED")
+            pid = row["pid"]
+            if navigation and not failed_load:
+                if self.patrol_active or self.goal_cancellations:
+                    raise RuntimeError("OPERATION_BUSY")
+                with self.node.lock:
+                    motion = self.node.odom_motion
+                    since = self.node.odom_stationary_since
+                    if (any(self.node.nav_goals.values()) or not motion or not motion[1]
+                            or since is None or motion[0] - since < .5
+                            or not 0 <= time.monotonic() - motion[0] < .35):
+                        raise RuntimeError("ROBOT_NOT_STATIONARY")
+
+        # MAP_STOP and partial startup cleanup retain the original group signal.
+        graceful = False
+        log = self.node.get_logger()
+        if navigation and not failed_load:
+            try:
+                self.shutdown_navigation(pid, session_id, bool(json.loads(row["binding"] or "null")))
+                graceful = True
+            except Exception as exc:
+                log.warning(f"nav_stop pid={pid} fallback=group reason={exc}")
+        if process_key(pid) != session_id or os.getpgid(pid) != pid:
+            raise RuntimeError("OWNER_CHANGED")
+        if graceful:
+            # Launch forwards SIGINT to its children and handles escalation.
+            os.kill(pid, signal.SIGINT)
+        else:
+            os.killpg(pid, signal.SIGINT)
+        if navigation:
+            log.info(f"nav_stop pid={pid} signal={'launch' if graceful else 'group'} elapsed_s={time.monotonic()-started:.3f}")
+        stop_deadline = started + (40 if navigation else 10)
+        stop_error = "STOP_NOT_CONFIRMED"
+        exited = None
+        while time.monotonic() < stop_deadline:
+            if not group_has_live_members(pid):
+                if exited is None:
+                    exited = time.monotonic()
+                    if navigation:
+                        log.info(f"nav_stop pid={pid} group_gone_s={exited-started:.3f}")
+                with self.lock:
+                    if self.status()["mode"] == "IDLE":
+                        if navigation:
+                            now = time.monotonic()
+                            log.info(f"nav_stop pid={pid} graph_wait_s={now-exited:.3f} total_s={now-started:.3f}")
+                        return
+                stop_error = "NAV_GRAPH_NOT_CLEARED" if navigation else "MAP_GRAPH_NOT_CLEARED"
+            time.sleep(.25)
+        raise RuntimeError(stop_error)
+
+    def navigation_load_timeout(self, log_path):
+        with self.node.lock:
+            lifecycle = self.node.nav_states.get("map_server")
+            grid_received = bool(self.node.grid_hash)
+        if lifecycle == "active":
+            return "NAV_MAP_GRID_MISMATCH" if grid_received else "NAV_MAP_GRID_MISSING"
+        try:
+            with log_path.open("rb") as log:
+                log.seek(max(0, log_path.stat().st_size - 65536))
+                if any(b"/_container/load_node (timeout)" in line for line in log):
+                    return "NAV_COMPONENT_LOAD_TIMEOUT"
+        except OSError:
+            pass
+        return "NAV_MAP_SERVER_NOT_ACTIVE"
+
     def run(self, op_id, operator, kind, params):
         task, reason, status = "", "", "SUCCEEDED"
         try:
@@ -392,11 +631,30 @@ class MappingOperations:
             folder.mkdir()
             if kind == "MAP_STAGE":
                 from rosorin_stage_map import stage_map
-                stage_map(self.root.parent / "navigation", params["mapAssetId"])
+                stage_map(self.root.parent / "navigation", params["mapAssetId"],
+                          saved_maps=self.saved_maps, log=self.node.get_logger().info)
             elif kind == "SET_INITIAL_POSE":
                 with self.lock:
                     self.validate_pose(self.status(), params)
-                self.node.set_initial_pose(params)
+                def checking_localization():
+                    with self.lock:
+                        self.db.execute("UPDATE operations SET reason=? WHERE id=?",
+                                        ("CHECKING_LOCALIZATION", op_id))
+                        self.db.commit()
+                def session_current():
+                    with self.lock:
+                        row = self.db.execute("SELECT pid FROM session WHERE id=? AND kind='MAP_LOAD'",
+                                              (params["sessionId"],)).fetchone()
+                        latest = self.db.execute("SELECT id FROM operations WHERE json_extract(body,'$.kind') "
+                                                 "IN ('SET_INITIAL_POSE','NAV_STOP') ORDER BY rowid DESC LIMIT 1").fetchone()
+                        if not row or not latest or latest["id"] != op_id or self.patrol_active:
+                            return False
+                        try:
+                            return process_key(row["pid"]) == params["sessionId"]
+                        except (FileNotFoundError, ProcessLookupError):
+                            return False
+
+                self.node.set_initial_pose(params, checking_localization, session_current)
             elif kind == "MAP_SAVE":
                 prefix = folder / params["name"]
                 subprocess.run(["ros2", "run", "nav2_map_server", "map_saver_cli", "-t", "/map",
@@ -419,14 +677,20 @@ class MappingOperations:
                                                  token=Path(os.environ["ROSORIN_DEVICE_TOKEN_FILE"]).read_text().strip())
                     if not client.configured:
                         raise OperationError(409, "DEVICE_HTTPS_NOT_CONFIGURED")
-                    client.download_deployment(params["deploymentId"])
+                    selected = self.navigation_asset(verify=True)
+                    if not selected or selected["assetId"] != params["mapAssetId"]:
+                        raise OperationError(409, "MAP_NOT_STAGED")
+                    client.download_deployment(
+                        params["deploymentId"],
+                        local_map=lambda manifest: self.deployment_map_files(selected, manifest),
+                    )
                     deployment = store.deployment(params["deploymentId"])
                 with self.lock:
                     if self.status()["mode"] != "IDLE":
                         raise RuntimeError("MODE_IN_USE")
                     command = self.navigation_command(params["mapAssetId"]) if kind == "MAP_LOAD" else self.launch_command()
                     launch_env = {**os.environ, "need_compile": "False"}
-                    if command[2] in ("slam", "navigation"):
+                    if command[2] in ("slam", str(FACTORY_BRINGUP)):
                         profile = json.loads(Path(os.environ["ROSORIN_BRINGUP_PROFILE"]).read_text())
                         for key in ("MACHINE_TYPE", "LIDAR_TYPE", "DEPTH_CAMERA_TYPE", "HOST", "MASTER"):
                             launch_env[key] = profile[key]
@@ -437,10 +701,11 @@ class MappingOperations:
                             raise ValueError("KEEPOUT_PROFILE_UNSUPPORTED")
                         launch_env.update({k: profile[k] for k in ("MACHINE_TYPE", "HOST", "MASTER")})
                         command, binding = prepare(folder / "keepout", deployment, self.navigation_asset(True),
-                                                   Path("/home/ubuntu/ros2_ws/src/navigation"), command)
+                                                   FACTORY_NAV, command)
                         binding["deploymentId"] = params["deploymentId"]
                     started = time.time()
-                    with (folder / "slam.log").open("w") as log:
+                    log_path = folder / "slam.log"
+                    with log_path.open("w") as log:
                         child = subprocess.Popen(command,
                             env=launch_env, start_new_session=True,
                             stdout=log, stderr=subprocess.STDOUT)
@@ -460,22 +725,16 @@ class MappingOperations:
                         break
                     time.sleep(.5)
                 else:
-                    raise RuntimeError("MAP_NOT_READY")
+                    if kind != "MAP_LOAD":
+                        raise RuntimeError("MAP_NOT_READY")
+                    failure = self.navigation_load_timeout(log_path)
+                    try:
+                        self.stop_session(key, operator, navigation=True, failed_load=True)
+                    except (OSError, RuntimeError) as exc:
+                        failure += f"; NAV_FAILURE_CLEANUP: {exc}"
+                    raise RuntimeError(failure)
             else:
-                with self.lock:
-                    row = self.db.execute("SELECT * FROM session WHERE id=? AND operator=?",
-                                          (params["sessionId"], operator)).fetchone()
-                    if not row or process_key(row["pid"]) != row["id"] or os.getpgid(row["pid"]) != row["pid"]:
-                        raise RuntimeError("OWNER_CHANGED")
-                    os.killpg(row["pid"], signal.SIGINT)
-                # Vendor Nav2 launch can spend ten seconds in each shutdown stage.
-                stop_deadline = time.monotonic() + (40 if kind == "NAV_STOP" else 10)
-                while time.monotonic() < stop_deadline:
-                    if not group_has_live_members(row["pid"]):
-                        break
-                    time.sleep(.25)
-                else:
-                    raise RuntimeError("STOP_NOT_CONFIRMED")
+                self.stop_session(params["sessionId"], operator, navigation=(kind == "NAV_STOP"))
         except Exception as exc:
             status, reason = "FAILED", str(exc)[:240]
         with self.lock:

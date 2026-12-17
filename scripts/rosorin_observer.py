@@ -1,5 +1,6 @@
 """Read-only ROSOrin telemetry for the platform bridge, with loopback RGB snapshots."""
 from collections import deque
+from typing import NamedTuple
 import base64
 import hashlib
 import json
@@ -21,14 +22,42 @@ import numpy as np
 from geometry_msgs.msg import PoseWithCovarianceStamped
 from lifecycle_msgs.srv import GetState
 from action_msgs.msg import GoalStatusArray
-from nav2_msgs.srv import GetCostmap, SetInitialPose
+from nav2_msgs.srv import ClearCostmapAroundRobot, GetCostmap, SetInitialPose
 from nav_msgs.msg import OccupancyGrid, Odometry
 from tf2_msgs.msg import TFMessage
 from tf2_ros import Buffer, TransformException, TransformListener
+from rclpy.context import Context
 from rclpy.node import Node
 from rclpy.qos import ReliabilityPolicy, DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from sensor_msgs.msg import Image, Imu, LaserScan
 from std_msgs.msg import UInt16
+from std_srvs.srv import Empty
+
+
+# Initial limits for the kaifashi field check. Covariance is uncertainty, not a ground-truth error.
+STATIONARY_POSITION_LIMIT_M = 0.10
+STATIONARY_YAW_LIMIT_RAD = math.radians(3)
+STATIONARY_SETTLE_SEC = 0.5
+STATIONARY_YAW_RATE_RAD_S = 0.05
+AMCL_POSITION_STD_LIMIT_M = 0.35
+AMCL_YAW_STD_LIMIT_RAD = math.radians(15)
+
+
+class AmclEstimate(NamedTuple):
+    stamp_ns: int
+    pose: tuple
+    variance: tuple
+
+
+def planar_pose(pose):
+    p, q = pose.position, pose.orientation
+    return p.x, p.y, math.atan2(2 * (q.w*q.z + q.x*q.y), 1 - 2 * (q.y*q.y + q.z*q.z))
+
+
+def stationary_pose_changed(reference, pose):
+    yaw = pose[2] - reference[2]
+    return (math.hypot(pose[0] - reference[0], pose[1] - reference[1]) > STATIONARY_POSITION_LIMIT_M
+            or abs(math.atan2(math.sin(yaw), math.cos(yaw))) > STATIONARY_YAW_LIMIT_RAD)
 
 
 class Observer(Node):
@@ -39,6 +68,8 @@ class Observer(Node):
         self.rgb = None
         self.battery = None
         self.scans = deque(maxlen=12)
+        self.last_missing_scan_log = 0.
+        self.calibration_token = None
         self.map_publishers = set()
         self.map_snapshot = None
         self.map_revision = ""
@@ -47,6 +78,7 @@ class Observer(Node):
         self.drivers = []
         self.grid_hash = ""
         self.amcl = None
+        self.pose_confirmation_issue = ""
         self.mask_topic = self.mask_sub = self.mask_hash = None
         self.filter_grid = None
         self.filter_costmap = self.create_client(GetCostmap, "/global_costmap/get_costmap")
@@ -56,9 +88,16 @@ class Observer(Node):
         self.free_cells = None
         self.odom_motion = None
         self.odom_stationary_since = None
+        self.odom_pose = None
+        self.odom_stationary_pose = None
+        self.odom_stationary_drift = False
         self.odom_source_ns = 0
+        self.imu_yaw_rate = math.nan
         self.nav_goals = {}
         self.pose_client = self.create_client(SetInitialPose, "/set_initial_pose")
+        self.clear_obstacles = self.create_client(
+            ClearCostmapAroundRobot, "/global_costmap/clear_around_global_costmap")
+        self.nomotion_client = self.create_client(Empty, "/request_nomotion_update")
         for action in ("navigate_to_pose", "navigate_through_poses", "follow_waypoints", "follow_path"):
             self.create_subscription(GoalStatusArray, "/" + action + "/_action/status",
                                      lambda msg, a=action: self.receive_goals(a, msg),
@@ -78,18 +117,40 @@ class Observer(Node):
         # Subscriptions on this reader are taken by timers on the main executor.
         self.sensor_reader = Node("rosorin_imu_health_reader", context=self.context,
                                   enable_rosout=False, start_parameter_services=False)
-        self.listener = TransformListener(self.transforms, self.sensor_reader)
+        self.listener = TransformListener(self.transforms, self.sensor_reader,
+                                          qos=QoSProfile(depth=100, reliability=ReliabilityPolicy.BEST_EFFORT))
         self.create_timer(0.025, self.sample_transforms)
-        # Health needs the newest IMU timestamp. Keep one DDS sample and take it
+        # Health and stop detection need the latest IMU sample. Take it
         # on a timer so the main executor need not wake for every IMU frame.
         self.imu_subscription = self.sensor_reader.create_subscription(
             Imu, "/imu", lambda msg: None,
             QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
         self.create_timer(0.1, self.sample_imu)
-        for topic, kind in [("/odom", Odometry), ("/scan_raw", LaserScan),
-                            ("/ascamera/camera_publisher/rgb0/image", Image)]:
+        for topic, kind in [("/odom", Odometry), ("/scan_raw", LaserScan)]:
             self.create_subscription(kind, topic, lambda msg, t=topic: self.receive(t, msg),
                                      qos_profile_sensor_data)
+        # A second node in the same context would still share the TF receive socket.
+        self.rgb_context = Context()
+        self.rgb_context.init(domain_id=self.context.get_domain_id())
+        self.rgb_reader = Node("rosorin_rgb_reader", context=self.rgb_context,
+                               enable_rosout=False, start_parameter_services=False)
+        self.rgb_topic = "/ascamera/camera_publisher/rgb0/image"
+        self.rgb_subscription = self.rgb_reader.create_subscription(
+            Image, self.rgb_topic, lambda msg: None,
+            QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
+        self.create_timer(0.05, self.sample_rgb)
+
+    def sample_rgb(self):
+        with self.rgb_subscription.handle:
+            sample = self.rgb_subscription.handle.take_message(Image, False)
+        if sample is not None:
+            self.receive(self.rgb_topic, sample[0])
+
+    def destroy_node(self):
+        self.rgb_reader.destroy_node()
+        self.rgb_context.try_shutdown()
+        self.sensor_reader.destroy_node()
+        return super().destroy_node()
 
     def capture_checkpoint(self, state, point, worker):
         from datetime import datetime, timezone
@@ -108,6 +169,9 @@ class Observer(Node):
             if stamp <= state["stoppedStamp"] or not 0 <= self.get_clock().now().nanoseconds - stamp <= 10**9:
                 return None
         image = CvBridge().imgmsg_to_cv2(msg, "bgr8")
+        # Reject empty / near-uniform frames. Scene-specific focus still needs review.
+        if image.size == 0 or cv2.meanStdDev(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY))[1].item() < 2.0:
+            raise ValueError("CAPTURE_NO_CONTRAST")
         ok, data = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 95])
         if not ok:
             raise ValueError("JPEG_ENCODING_FAILED")
@@ -119,8 +183,37 @@ class Observer(Node):
 
     def receive_amcl(self, msg):
         if msg.header.frame_id == "map":
+            stamp = msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec
+            variance = msg.pose.covariance
+            estimate = AmclEstimate(stamp, planar_pose(msg.pose.pose), (variance[0], variance[7], variance[35]))
             with self.lock:
-                self.amcl = msg.header.stamp.sec + msg.header.stamp.nanosec / 1e9
+                if self.amcl is None or stamp > self.amcl.stamp_ns:
+                    self.amcl = estimate
+
+    def localization_issue(self, pose, scan, calibration_odom=None):
+        with self.lock:
+            amcl, motion = self.amcl, self.odom_motion
+            active = self.nav_states.get("amcl") == "active"
+            odom = self.odom_pose
+            drifting = self.odom_stationary_drift if calibration_odom is None else (
+                odom is None or not all(math.isfinite(v) for v in odom)
+                or stationary_pose_changed(calibration_odom, odom)
+            )
+            confirmation = self.pose_confirmation_issue
+        if (not active or not amcl or not pose or not all(math.isfinite(v) for v in amcl.pose)
+                or not all(math.isfinite(pose[k]) for k in ("x", "y", "yaw"))):
+            return "AMCL_NOT_READY"
+        if not scan:
+            return "LOCALIZATION_SCAN_MISSING"
+        if not motion or time.monotonic() - motion[0] > 0.35:
+            return "LOCALIZATION_ODOM_STALE"
+        if drifting:
+            return "LOCALIZATION_ODOM_DRIFT"
+        vx, vy, vyaw = amcl.variance
+        if (not all(math.isfinite(v) and v >= 0 for v in amcl.variance) or not any(amcl.variance)
+                or max(vx, vy) > AMCL_POSITION_STD_LIMIT_M**2 or vyaw > AMCL_YAW_STD_LIMIT_RAD**2):
+            return "LOCALIZATION_UNCERTAIN"
+        return confirmation if calibration_odom is None else ""
 
     def receive_goals(self, action, msg):
         with self.lock:
@@ -147,7 +240,10 @@ class Observer(Node):
                     or not 0 <= row < meta["height"] or not self.free_cells[row, col]):
                 raise OperationError(422, "INVALID_MAP_POSE")
 
-    def set_initial_pose(self, params):
+    def set_initial_pose(self, params, on_ack, session_current):
+        from rosorin_mapping import OperationError
+
+        token = object()
         request = SetInitialPose.Request()
         now = self.get_clock().now()
         request.pose.header.frame_id = "map"
@@ -157,21 +253,199 @@ class Observer(Node):
         pose.pose.orientation.z = math.sin(params["yaw"] / 2)
         pose.pose.orientation.w = math.cos(params["yaw"] / 2)
         pose.covariance[0], pose.covariance[7], pose.covariance[35] = 0.25, 0.25, 0.0685
-        future = self.pose_client.call_async(request)
-        completed = threading.Event()
-        future.add_done_callback(lambda _: completed.set())
-        if not completed.wait(5):
-            self.pose_client.remove_pending_request(future)
-            raise RuntimeError("POSE_SERVICE_UNCONFIRMED")
-        future.result()
-        for _ in range(60):
+        with self.lock:
+            calibration_odom = self.odom_pose
+            if calibration_odom is None or not all(math.isfinite(v) for v in calibration_odom):
+                raise RuntimeError("LOCALIZATION_ODOM_STALE")
+            self.calibration_token = token
+            stationary_since = self.odom_stationary_since
+            self.pose_confirmation_issue = "CHECKING_LOCALIZATION"
+        issue = "POSE_SERVICE_UNCONFIRMED"
+        try:
+            future = self.pose_client.call_async(request)
+            completed = threading.Event()
+            future.add_done_callback(lambda _: completed.set())
+            if not completed.wait(5):
+                self.pose_client.remove_pending_request(future)
+                raise RuntimeError(issue)
+            future.result()
+            on_ack()
+            issue = "AMCL_UPDATE_UNCONFIRMED"
+            self.confirm_localization(params, now.nanoseconds, calibration_odom, token, stationary_since,
+                                      session_current)
+            issue = ""
+        except (OperationError, RuntimeError) as exc:
+            issue = str(exc)
+            raise
+        finally:
             with self.lock:
-                if self.map_revision != params["revision"]:
-                    raise RuntimeError("MAP_CHANGED")
-                if self.amcl and self.amcl > now.nanoseconds / 1e9:
-                    return
-            time.sleep(0.1)
-        raise RuntimeError("AMCL_UPDATE_UNCONFIRMED")
+                if self.calibration_token is token and self.map_revision == params["revision"] and self.pose_confirmation_issue == "CHECKING_LOCALIZATION":
+                    self.pose_confirmation_issue = issue
+            if issue in ("LOCALIZATION_NOT_STABLE", "LOCALIZATION_UNCERTAIN", "AMCL_UPDATE_UNCONFIRMED",
+                         "LOCALIZATION_SCAN_MISSING"):
+                threading.Thread(target=self.recheck_localization,
+                                 args=(params, calibration_odom, token, stationary_since, session_current),
+                                 daemon=True).start()
+
+    def recheck_localization(self, params, origin, token, stationary_since, session_current):
+        # Start a new run of evidence. Never publish another initial pose on retry.
+        with self.lock:
+            if self.calibration_token is not token:
+                return
+            self.pose_confirmation_issue = "RECHECKING_LOCALIZATION"
+        try:
+            self.confirm_localization(params, self.get_clock().now().nanoseconds, origin, token,
+                                      stationary_since, session_current, recheck=True)
+        except Exception as exc:
+            with self.lock:
+                if self.calibration_token is token and self.pose_confirmation_issue == "RECHECKING_LOCALIZATION":
+                    self.pose_confirmation_issue = str(exc)
+            self.get_logger().info(f"localization_recheck_ended reason={exc}")
+
+    def refresh_obstacles(self, params, token, stationary_since, session_current, calibration_odom):
+        # Only map -> odom changed. Preserve the odom-frame local voxel layer.
+        # ClearAround uses the full side length and skips static layers and filters.
+        def check_session():
+            if not session_current():
+                raise RuntimeError("SESSION_CHANGED")
+            self.validate_initial_pose(params)
+            with self.lock:
+                if self.calibration_token is not token or self.odom_stationary_since != stationary_since:
+                    raise RuntimeError("SESSION_CHANGED")
+                if not self.odom_pose or stationary_pose_changed(calibration_odom, self.odom_pose):
+                    raise RuntimeError("LOCALIZATION_ODOM_DRIFT")
+                return self.map_snapshot
+
+        stamps = {}
+        def updated(msg, frame):
+            if msg.header.frame_id == frame and len(msg.data) == msg.info.width * msg.info.height > 0:
+                stamps[frame] = rclpy.time.Time.from_msg(msg.header.stamp).nanoseconds
+
+        subscriptions = []
+        try:
+            for scope, frame in (("global", "map"), ("local", "odom")):
+                subscriptions.append(self.create_subscription(
+                    OccupancyGrid, f"/{scope}_costmap/costmap",
+                    lambda msg, f=frame: updated(msg, f), qos_profile_sensor_data))
+            if not self.clear_obstacles.service_is_ready():
+                raise RuntimeError("COSTMAP_REFRESH_UNAVAILABLE")
+            meta = check_session()
+            request = ClearCostmapAroundRobot.Request()
+            request.reset_distance = 2.0 * max(meta["width"], meta["height"]) * meta["resolution"]
+            future = self.clear_obstacles.call_async(request)
+            done = threading.Event()
+            future.add_done_callback(lambda _: done.set())
+            if not done.wait(3):
+                self.clear_obstacles.remove_pending_request(future)
+                raise RuntimeError("COSTMAP_REFRESH_TIMEOUT")
+            future.result()
+            cleared = self.get_clock().now().nanoseconds
+            self.get_logger().info("calibration_global_obstacles_cleared")
+            # Require a projectable post-clear scan, then fresh publications from
+            # both costmaps. Service completion alone doesn't mean they rebuilt.
+            deadline = time.monotonic() + 8
+            after_scan = None
+            while time.monotonic() < deadline:
+                with self.lock:
+                    scans = [(t, m) for t, m in reversed(self.scans)
+                             if rclpy.time.Time.from_msg(m.header.stamp).nanoseconds > cleared]
+                if after_scan is None and self.scan_points(scans):
+                    after_scan = self.get_clock().now().nanoseconds
+                if after_scan and all(stamps.get(f, 0) > after_scan for f in ("map", "odom")):
+                    check_session()
+                    live = self.live(params["revision"], calibration_odom=calibration_odom)
+                    if not live["navigation"]["localizationIssue"]:
+                        self.get_logger().info(f"calibration_costmaps_ready scan={after_scan} stamps={stamps}")
+                        return
+                time.sleep(.1)
+            raise RuntimeError("COSTMAP_REFRESH_TIMEOUT")
+        finally:
+            for sub in subscriptions:
+                self.destroy_subscription(sub)
+
+    def confirm_localization(self, params, after_ns, calibration_odom, token, stationary_since,
+                             session_current, recheck=False):
+        started = time.monotonic()
+        next_request = 0.
+        pending = None
+        last_stamp = after_ns
+        baseline = None
+        stable_count = 0
+        reason = "AMCL_UPDATE_UNCONFIRMED"
+        next_session_check = 0.
+        try:
+            while recheck or time.monotonic() - started < 8:
+                if recheck and time.monotonic() >= next_session_check:
+                    if not session_current():
+                        raise RuntimeError("SESSION_CHANGED")
+                    next_session_check = time.monotonic() + 1
+                with self.lock:
+                    if self.calibration_token is not token:
+                        raise RuntimeError("SESSION_CHANGED")
+                    if self.odom_stationary_since != stationary_since:
+                        raise RuntimeError("ROBOT_NOT_STATIONARY")
+                self.validate_initial_pose(params)
+                if pending is not None and pending.done():
+                    pending.result()
+                    pending = None
+                with self.lock:
+                    amcl = self.amcl
+                if amcl and amcl.stamp_ns > last_stamp:
+                    if amcl.stamp_ns - last_stamp > 3_000_000_000:
+                        baseline = None
+                        stable_count = 0
+                    last_stamp = amcl.stamp_ns
+                    if not 0 <= self.get_clock().now().nanoseconds - last_stamp <= 2_000_000_000:
+                        stable_count = 0
+                        baseline = None
+                        reason = "AMCL_UPDATE_UNCONFIRMED"
+                        continue
+                    live = self.live(params["revision"], calibration_odom=calibration_odom)
+                    if live["revision"] != params["revision"]:
+                        raise RuntimeError("MAP_CHANGED")
+                    quality_issue = live["navigation"]["localizationIssue"]
+                    reason = quality_issue or "LOCALIZATION_NOT_STABLE"
+                    if reason == "LOCALIZATION_ODOM_DRIFT":
+                        break
+                    if quality_issue:
+                        stable_count = 0
+                        baseline = None
+                    elif baseline is None or stationary_pose_changed(baseline.pose, amcl.pose):
+                        baseline = amcl
+                        stable_count = 1
+                    else:
+                        stable_count += 1
+                        if stable_count >= 3 and amcl.stamp_ns - baseline.stamp_ns >= 1_000_000_000:
+                            pose = live["pose"]
+                            if stationary_pose_changed(amcl.pose, (pose["x"], pose["y"], pose["yaw"])):
+                                continue
+                            self.refresh_obstacles(params, token, stationary_since, session_current, calibration_odom)
+                            with self.lock:
+                                if (self.calibration_token is not token or self.map_revision != params["revision"]
+                                        or self.odom_stationary_since != stationary_since):
+                                    raise RuntimeError("SESSION_CHANGED")
+                                odom = self.odom_pose
+                                if (odom is None or not all(math.isfinite(v) for v in odom)
+                                        or stationary_pose_changed(calibration_odom, odom)):
+                                    raise RuntimeError("LOCALIZATION_ODOM_DRIFT")
+                                # AMCL has corrected the accumulated map error. Measure new drift from here.
+                                self.odom_stationary_pose = odom
+                                self.odom_stationary_drift = False
+                                self.pose_confirmation_issue = ""
+                            self.get_logger().info(f"localization_confirmed revision={params['revision']} "
+                                                   f"pose={amcl.pose} variance={amcl.variance}")
+                            return
+                # After the active retry window, only evaluate naturally arriving fresh estimates.
+                if (time.monotonic() - started < 24 and pending is None and time.monotonic() >= next_request
+                        and self.nomotion_client.service_is_ready()):
+                    pending = self.nomotion_client.call_async(Empty.Request())
+                    next_request = time.monotonic() + (1.0 if recheck else 0.6)
+                time.sleep(0.1)
+        finally:
+            if pending is not None and not pending.done():
+                self.nomotion_client.remove_pending_request(pending)
+        self.get_logger().warning(f"localization_unconfirmed revision={params['revision']} reason={reason}")
+        raise RuntimeError(reason)
 
     def poll_navigation(self):
         for name, client in self.state_clients.items():
@@ -198,6 +472,8 @@ class Observer(Node):
                 self.nav_states[name] = label
                 if name == "amcl" and label == "unavailable":
                     self.amcl = None
+                    self.calibration_token = None
+                    self.pose_confirmation_issue = ""
 
     def sample_transforms(self):
         for subscription, callback in ((self.listener.tf_static_sub, self.listener.static_callback),
@@ -220,6 +496,15 @@ class Observer(Node):
             age = max(0, time.time_ns() - received) / 1e9 if received > 0 else 0
             with self.lock:
                 self.seen["/imu"] = (now - age, msg.header.stamp)
+                self.imu_yaw_rate = msg.angular_velocity.z if msg.angular_velocity_covariance[0] != -1 else math.nan
+
+    def imu_at_rest(self, now, now_ns):
+        if not math.isfinite(self.imu_yaw_rate):
+            return False
+        received, stamp = self.seen["/imu"]
+        age_ns = now_ns - (stamp.sec * 10**9 + stamp.nanosec)
+        return (0 <= now - received <= 0.25 and 0 <= age_ns <= 250_000_000
+                and abs(self.imu_yaw_rate) < STATIONARY_YAW_RATE_RAD_S)
 
     def receive(self, topic, msg):
         with self.lock:
@@ -227,14 +512,31 @@ class Observer(Node):
             if isinstance(msg, Odometry):
                 twist = msg.twist.twist
                 now = time.monotonic()
+                now_ns = self.get_clock().now().nanoseconds
                 stamp = msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec
                 fresh = (stamp > self.odom_source_ns and
-                         0 <= self.get_clock().now().nanoseconds - stamp <= 350_000_000)
-                stationary = fresh and math.hypot(twist.linear.x, twist.linear.y) < 0.02 and abs(twist.angular.z) < 0.05
-                if not stationary:
+                         0 <= now_ns - stamp <= 350_000_000)
+                self.odom_pose = planar_pose(msg.pose.pose) if fresh else None
+                # Wheel speed can reach zero while the chassis is still rotating.
+                # Start the fixed drift baseline only after both sensors have settled.
+                speed = math.hypot(twist.linear.x, twist.linear.y)
+                turn_rate = abs(twist.angular.z)
+                moving = speed >= 0.02 or turn_rate >= STATIONARY_YAW_RATE_RAD_S
+                quiet = (fresh and not moving and math.isfinite(speed) and math.isfinite(turn_rate)
+                         and all(math.isfinite(v) for v in self.odom_pose) and self.imu_at_rest(now, now_ns))
+                if not quiet:
                     self.odom_stationary_since = None
+                    self.odom_stationary_pose = None
+                    if fresh and moving:
+                        self.odom_stationary_drift = False
                 elif self.odom_stationary_since is None or now - self.odom_motion[0] > 0.35:
                     self.odom_stationary_since = now
+                    self.odom_stationary_pose = None
+                stationary = quiet and now - self.odom_stationary_since >= STATIONARY_SETTLE_SEC
+                if stationary:
+                    if self.odom_stationary_pose is None:
+                        self.odom_stationary_pose = self.odom_pose
+                    self.odom_stationary_drift |= stationary_pose_changed(self.odom_stationary_pose, self.odom_pose)
                 self.odom_motion = (now, stationary)
                 self.odom_source_ns = stamp
             if isinstance(msg, Image):
@@ -243,6 +545,7 @@ class Observer(Node):
                 self.scans.append((time.monotonic(), msg))
 
     def update_launches(self):
+        from rosorin_mapping import FACTORY_BRINGUP, FACTORY_NAV
         launches, drivers = [], []
         parents, launch_names = {}, {}
         driver_names = {"aurora930_node": "RGB-D", "ldlidar_stl_ros2_node": "雷达",
@@ -270,6 +573,7 @@ class Observer(Node):
                     launch_names[pid] = " ".join(args[index+2:index+4])
                     mode = expected.get(tuple(args[index+2:index+4]))
                     if args[index+2:index+3] in (["/home/ubuntu/ros2_ws/src/navigation/launch/include/bringup.launch.py"],
+                                                [str(FACTORY_BRINGUP)], [str(FACTORY_NAV.parent / "factory.launch.py")],
                                                 [str(Path(__file__).with_name("rosorin_keepout.launch.py"))]):
                         mode = "厂商导航"
                     if mode:
@@ -291,6 +595,9 @@ class Observer(Node):
                 self.free_cells = None
                 self.grid_hash = ""
                 self.map_publishers = set()
+                self.amcl = None
+                self.calibration_token = None
+                self.pose_confirmation_issue = ""
 
     def publisher_ids(self):
         return {bytes(endpoint.endpoint_gid) for endpoint in self.get_publishers_info_by_topic("/map")}
@@ -372,19 +679,25 @@ class Observer(Node):
                         origin=[origin.position.x, origin.position.y, yaw], negate=0)
         data = pixels[::-1].tobytes()
         revision = hashlib.sha256(json.dumps(snapshot).encode() + data).hexdigest()
+        map_stamp_ns = msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec
         publishers = self.publisher_ids()
         with self.lock:
             self.map_publishers = publishers
             if revision != self.map_revision:
+                # On observer restart the latched AMCL estimate may arrive before the map.
+                if self.map_revision or (self.amcl and self.amcl.stamp_ns < map_stamp_ns):
+                    self.amcl = None
+                self.calibration_token = None
+                self.pose_confirmation_issue = ""
                 self.free_cells = cells == 0
                 snapshot["pgm_base64"] = base64.b64encode(data).decode()
                 self.map_snapshot, self.map_revision = snapshot, revision
                 geometry = struct.pack("<IIfddd", info.width, info.height, info.resolution,
                                        origin.position.x, origin.position.y, yaw)
                 self.grid_hash = hashlib.sha256(geometry + cells.tobytes()).hexdigest()
-            self.map_stamp = msg.header.stamp.sec + msg.header.stamp.nanosec / 1e9
+            self.map_stamp = map_stamp_ns / 1e9
 
-    def live(self, known_revision):
+    def live(self, known_revision, calibration_odom=None):
         pose = None
         try:
             tf = self.transforms.lookup_transform("map", "base_footprint", rclpy.time.Time())
@@ -399,25 +712,38 @@ class Observer(Node):
         with self.lock:
             result = dict(revision=self.map_revision, stamp=self.map_stamp, pose=pose,
                           navigation=dict(gridSha256=self.grid_hash, lifecycle=dict(self.nav_states),
-                                          amclStamp=self.amcl))
+                                          amclStamp=self.amcl.stamp_ns / 1e9 if self.amcl else None))
             if known_revision != self.map_revision:
                 result["snapshot"] = self.map_snapshot
             scans = list(reversed(self.scans))
         result["scan"] = self.scan_points(scans)
+        result["navigation"]["localizationIssue"] = self.localization_issue(pose, result["scan"], calibration_odom)
         result["health"] = self.health()
         return result
 
     def scan_points(self, scans):
+        now_ns = self.get_clock().now().nanoseconds
         for received, msg in scans:
             if time.monotonic() - received > 2:
                 return []
+            stamp = rclpy.time.Time.from_msg(msg.header.stamp)
+            if not 0 <= now_ns - stamp.nanoseconds <= 2_000_000_000:
+                continue
             try:
-                tf = self.transforms.lookup_transform("map", msg.header.frame_id,
-                                                      rclpy.time.Time.from_msg(msg.header.stamp))
+                tf = self.transforms.lookup_transform("map", msg.header.frame_id, stamp)
                 break
             except TransformException:
                 continue
         else:
+            if scans and self.nav_states.get("amcl") == "active" and time.monotonic() - self.last_missing_scan_log > 5:
+                self.last_missing_scan_log = time.monotonic()
+                latest = rclpy.time.Time.from_msg(scans[0][1].header.stamp)
+                details = []
+                for target, source in (("map", "odom"), ("odom", scans[0][1].header.frame_id)):
+                    valid, reason = self.transforms.can_transform(target, source, latest, return_debug_tuple=True)[:2]
+                    details.append(f"{target}<-{source}: {reason if not valid else 'available'}")
+                self.get_logger().info(f"scan_projection_missing scan_age_ms={(now_ns-latest.nanoseconds)/1e6:.0f} "
+                                       + " | ".join(details))
             return []
         q, t = tf.transform.rotation, tf.transform.translation
         # Project the laser plane into map XY, including any sensor roll or pitch.
@@ -676,7 +1002,6 @@ def main():
             images.stop()
         server.shutdown()
         server.server_close()
-        node.sensor_reader.destroy_node()
         node.destroy_node()
 
 

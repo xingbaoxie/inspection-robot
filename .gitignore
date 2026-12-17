@@ -39,6 +39,15 @@ core.*
 frames_*.gv
 frames_*.pdf
 runs/
+
+# Local operations database and ROS 2 recordings
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db3
+*.mcap
+rosbag2_*/
+
 # Derived from the current map and complete patrol annotation at patrol startup.
 maps/keepout/
 

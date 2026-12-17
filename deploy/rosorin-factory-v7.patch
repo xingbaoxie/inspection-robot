@@ -1,0 +1,123 @@
+--- a/observer.py
++++ b/observer.py
+@@ -542,6 +542,7 @@
+                 self.scans.append((time.monotonic(), msg))
+ 
+     def update_launches(self):
++        from rosorin_mapping import FACTORY_BRINGUP, FACTORY_NAV
+         launches, drivers = [], []
+         parents, launch_names = {}, {}
+         driver_names = {"aurora930_node": "RGB-D", "ldlidar_stl_ros2_node": "雷达",
+@@ -569,6 +570,7 @@
+                     launch_names[pid] = " ".join(args[index+2:index+4])
+                     mode = expected.get(tuple(args[index+2:index+4]))
+                     if args[index+2:index+3] in (["/home/ubuntu/ros2_ws/src/navigation/launch/include/bringup.launch.py"],
++                                                [str(FACTORY_BRINGUP)], [str(FACTORY_NAV.parent / "factory.launch.py")],
+                                                 [str(Path(__file__).with_name("rosorin_keepout.launch.py"))]):
+                         mode = "厂商导航"
+                     if mode:
+--- a/rosorin_keepout.py
++++ b/rosorin_keepout.py
+@@ -53,7 +53,8 @@
+     if width * height > 32_000_000:
+         raise ValueError("KEEPOUT_MAP_TOO_LARGE")
+     config = yaml.safe_load((vendor / "config/nav2_params.yaml").read_text())
+-    radius = configured_radius(config)
++    # Keep the existing 22 cm exclusion margin when the factory planner uses a 10 cm radius.
++    radius = max(0.22, configured_radius(config))
+     # Cover a cell intersecting a polygon even if its centre lies just outside.
+     padding = {z["id"]: radius + z["mask_padding_m"] + res / math.sqrt(2) for z in zones}
+     pixels = make_pixels(width, height, res, grid["origin"], zones, padding) if zones else bytes(width * height)
+--- a/rosorin_mapping.py
++++ b/rosorin_mapping.py
+@@ -14,7 +14,10 @@
+ from uuid import UUID
+ 
+ 
+-# Allow 2 cm beyond Nav2's 8 cm goal tolerance for settling after the stop command.
++FACTORY_NAV = Path("/home/ubuntu/shared/rosorin-original-20261216a/navigation")
++FACTORY_BRINGUP = FACTORY_NAV / "launch/include/bringup.launch.py"
++
++# Platform acceptance stays independent of the factory controller's looser tolerance.
+ MANUAL_GOAL_DISTANCE_M = 0.10
+ MANUAL_GOAL_HEADING_RAD = 0.35
+ 
+@@ -154,13 +157,17 @@
+                     or self.node.count_publishers("/imu") != 1
+                     or self.node.health()["topics"].get("/imu", {}).get("ageMs", 99999) > 2000):
+                 raise OperationError(409, "BASE_NOT_READY")
+-            nav = "/home/ubuntu/ros2_ws/src/navigation"
+-            return ["ros2", "launch", nav + "/launch/include/bringup.launch.py",
++            params = FACTORY_NAV / "config/nav2_params.yaml"
++            if not all(p.is_file() for p in (FACTORY_BRINGUP, params, FACTORY_NAV / "config/nav2_controller_teb.yaml",
++                                              FACTORY_NAV / "config/behavior_trees/navigate_to_pose_without_backup.xml")):
++                raise OperationError(409, "FACTORY_NAV_MISSING")
++            return ["ros2", "launch", str(FACTORY_BRINGUP),
+                     "map:=" + str(prefix.with_suffix(".yaml")),
+-                    "params_file:=" + nav + "/config/nav2_params.yaml", "use_teb:=true"]
++                    "params_file:=" + str(params), "use_teb:=true", "use_sim_time:=false", "autostart:=true"]
+         if self.node.count_publishers("/imu"):
+             raise OperationError(409, "BASE_PARTIALLY_ACTIVE")
+-        return ["ros2", "launch", "navigation", "navigation.launch.py", "map:=" + str(prefix)]
++        # Never fall back to the installed stack or start a second set of drivers.
++        raise OperationError(409, "BASE_NOT_READY")
+ 
+     def launch_command(self):
+         # Refuse to start a second driver when the former launch exited only partially.
+@@ -408,7 +415,6 @@
+             state, reason = self.single_goal.execute(
+                 op_id, params, cancellation, lambda value: update("RUNNING", value),
+                 recover, (lambda: self.filter_ready(binding)) if binding else None,
+-                manual=manual,
+             )
+             if state in ("SUCCEEDED", "CANCELED", "FAILED") and reason not in ("GOAL_REJECTED", "NAV_OR_LINK_UNAVAILABLE"):
+                 update("RUNNING", "WAITING_STOP_OBSERVATION")
+@@ -566,7 +572,7 @@
+                         raise RuntimeError("MODE_IN_USE")
+                     command = self.navigation_command(params["mapAssetId"]) if kind == "MAP_LOAD" else self.launch_command()
+                     launch_env = {**os.environ, "need_compile": "False"}
+-                    if command[2] in ("slam", "navigation"):
++                    if command[2] in ("slam", str(FACTORY_BRINGUP)):
+                         profile = json.loads(Path(os.environ["ROSORIN_BRINGUP_PROFILE"]).read_text())
+                         for key in ("MACHINE_TYPE", "LIDAR_TYPE", "DEPTH_CAMERA_TYPE", "HOST", "MASTER"):
+                             launch_env[key] = profile[key]
+@@ -577,7 +583,7 @@
+                             raise ValueError("KEEPOUT_PROFILE_UNSUPPORTED")
+                         launch_env.update({k: profile[k] for k in ("MACHINE_TYPE", "HOST", "MASTER")})
+                         command, binding = prepare(folder / "keepout", deployment, self.navigation_asset(True),
+-                                                   Path("/home/ubuntu/ros2_ws/src/navigation"), command)
++                                                   FACTORY_NAV, command)
+                         binding["deploymentId"] = params["deploymentId"]
+                     started = time.time()
+                     log_path = folder / "slam.log"
+--- a/rosorin_single_goal.py
++++ b/rosorin_single_goal.py
+@@ -1,6 +1,5 @@
+ """Supervise a single NavigateToPose request using its persistent operation UUID."""
+ import math
+-from pathlib import Path
+ import threading
+ import time
+ from uuid import UUID
+@@ -31,7 +30,7 @@
+         with self.lock:
+             return self.last_heartbeat is not None and time.monotonic() - self.last_heartbeat < self.link_timeout
+ 
+-    def execute(self, op_id, params, cancellation, phase, recover=False, filter_ready=None, *, manual=False):
++    def execute(self, op_id, params, cancellation, phase, recover=False, filter_ready=None):
+         """Called on a worker thread. Only the ROS executor processes ROS futures."""
+         goal_id = RosUUID(uuid=list(UUID(op_id).bytes))
+         reason = "PROCESS_RESTARTED" if recover else ""
+@@ -42,11 +41,7 @@
+             if not self.link_ok() or not self.client.server_is_ready():
+                 return "FAILED", "NAV_OR_LINK_UNAVAILABLE"
+             goal = NavigateToPose.Goal()
+-            if manual:
+-                tree = Path(__file__).with_name("rosorin_manual_point.xml")
+-                if not tree.is_file():
+-                    return "FAILED", "MANUAL_NAV_TREE_MISSING"
+-                goal.behavior_tree = str(tree.resolve())
++            # Empty behavior_tree selects bt_navigator's configured factory tree.
+             goal.pose.header.frame_id = "map"
+             goal.pose.header.stamp = self.node.get_clock().now().to_msg()
+             pose = goal.pose.pose
