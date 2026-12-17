@@ -11,8 +11,8 @@
 | [单点导航](scripts/rosorin_single_goal.py)与[禁行区](scripts/rosorin_keepout.py) | 现场 Nav2 目标、取消、失联保护和禁行过滤 |
 | [巡检适配器](scripts/rosorin_patrol.py) | 执行冻结路线、到点拍照和结果回传 |
 | [共享 Python 包](src/ylhb_mobile_bridge/) | 校验路线与地图、持久化作业、云通信、照片及地图上传 |
-| [观察节点服务](deploy/rosorin-observer.service) | 从 MentorPi 宿主机监督适配器 |
-| [离线路线工具](tools/route_map_tool/route_map_tool.html) | 在浏览器中编辑路线和禁行区 |
+| [观察节点服务](patches/systemd/rosorin-observer.service) | 从 MentorPi 宿主机监督适配器 |
+| [补丁与重建说明](patches/README.md) | 车端部署状态、版本依赖和重编译注意事项 |
 
 ## 车端部署与只读检查
 
@@ -26,12 +26,12 @@
 source /home/ubuntu/ros2_ws/install/setup.bash
 colcon build --packages-select ylhb_mobile_bridge
 source install/setup.bash
-python3 scripts/smoke_robot_platform_v1.py
+python3 src/ylhb_mobile_bridge/test/smoke_robot_platform_v1.py
 ```
 
-将 `scripts/rosorin_observer.py` 部署为 `/home/ubuntu/shared/rosorin-observer/observer.py`。同目录配套脚本为 `rosorin_mapping.py`、`rosorin_patrol.py`、`rosorin_single_goal.py`、`rosorin_route_plan.py`、`rosorin_stage_map.py`、`rosorin_stage_deployment.py`、`rosorin_keepout.py`、`rosorin_keepout.launch.py` 和 `generate_keepout_mask.py`。IMU 补偿由厂商外设启动链加载。
+将 `scripts/rosorin_observer.py` 部署为 `/home/ubuntu/shared/rosorin-observer/observer.py`。同目录配套脚本为 `rosorin_mapping.py`、`rosorin_patrol.py`、`rosorin_single_goal.py`、`rosorin_route_plan.py`、`rosorin_stage_map.py`、`rosorin_keepout.py`、`rosorin_keepout.launch.py` 和 `generate_keepout_mask.py`。IMU 补偿由厂商外设启动链加载。
 
-在宿主机 `pi` 用户下，将 [rosorin-observer.service](deploy/rosorin-observer.service) 放入 `~/.config/systemd/user/`，临时联调也可放入 `$XDG_RUNTIME_DIR/systemd/user/`。持久配置放在 `~/.config/rosorin/observer.env`，`$XDG_RUNTIME_DIR/rosorin-observer.env` 可从现场覆盖。令牌文件须可由容器运行用户读取；设备令牌与现场作业令牌各自配置，实际值留在现场。
+在宿主机 `pi` 用户下，将 [rosorin-observer.service](patches/systemd/rosorin-observer.service) 放入 `~/.config/systemd/user/`，临时联调也可放入 `$XDG_RUNTIME_DIR/systemd/user/`。持久配置放在 `~/.config/rosorin/observer.env`，`$XDG_RUNTIME_DIR/rosorin-observer.env` 可从现场覆盖。令牌文件须可由容器运行用户读取；设备令牌与现场作业令牌各自配置，实际值留在现场。
 
 | 能力 | 环境变量 |
 | --- | --- |
@@ -51,16 +51,16 @@ python3 scripts/smoke_robot_platform_v1.py
 3. 正式巡检绑定不可变的路线和部署 ID，车端收到 START 时按需下载。普通路线绑定所选地图，带禁行区的路线须使用同一部署加载导航和过滤器。平台允许受管任务后，再由现场人员在已定位、Nav2 就绪的条件下启动。
 4. 单点目标和取消都按 UUID 对账。心跳失联时由车端按配置取消原目标；是否停稳还需核对新鲜低速里程和现场状态。现场运动由操作员执行，同一时刻只使用一套控制入口。
 
-也可提前下载部署包。下载步骤只接收和校验文件，导航加载、定位和启动巡检分别在现场完成。
+如需提前下载部署包，可手动运行 [部署包下载工具](tools/rosorin_stage_deployment.py)。下载步骤只接收和校验文件，导航加载、定位和启动巡检分别在现场完成。
 
 ```bash
-python3 scripts/rosorin_stage_deployment.py "$deployment_id" --store "$deployment_store"
+python3 tools/rosorin_stage_deployment.py "$deployment_id" --store "$deployment_store"
 ```
 
-路线正式发布使用 v3，坐标系为 `map`，位置用米、yaw 用弧度。地图 YAML、PGM、栅格尺寸、分辨率、原点和摘要须匹配；起点和目标位置在 `start_pose`、`targets[]` 中定义，`routes[].target_ids` 指定巡检顺序。离线工具打开对应 YAML、PGM 和路线 JSON，编辑起点、目标和禁行多边形后导出。需要检查外廓与禁行边界时，用同一份路线地图和现场一致的 Nav2 参数。
+路线正式发布使用 v3，坐标系为 `map`，位置用米、yaw 用弧度。地图 YAML、PGM、栅格尺寸、分辨率、原点和摘要须匹配；起点和目标位置在 `start_pose`、`targets[]` 中定义，`routes[].target_ids` 指定巡检顺序。在管理平台的路线规划页面选择地图，编辑起点、巡检点和禁行区后导出路线 JSON。使用[路线安全校验工具](tools/validate_route_safety.py)检查外廓与禁行边界时，用同一份路线地图和现场一致的 Nav2 参数。
 
 ```bash
-python3 scripts/validate_route_safety.py \
+python3 tools/validate_route_safety.py \
   --map map.yaml --route route.json --nav2-params nav2_params.yaml --report
 ```
 
@@ -68,7 +68,7 @@ python3 scripts/validate_route_safety.py \
 
 ## Point1 B 版本管理
 
-[Point1 B 构建材料](deploy/rosorin-nav-point1-b)用于从指定 A 版一次性生成 B 版。脚本要求 B 目录不存在，且输入包括原始 A 版 `rosorin_mapping.py`。已有 B 版的车端不要重跑 `stage.sh`。本地合并后的业务脚本单独校验，禁止用它替换历史补丁输入或更新 `before.sha`、`after.sha`。
+[Point1 B 构建材料](patches/navigation/point1-b)用于从指定 A 版一次性生成 B 版。脚本要求 B 目录不存在，且输入包括原始 A 版 `rosorin_mapping.py`。已有 B 版的车端不要重跑 `stage.sh`。本地合并后的业务脚本单独校验，禁止用它替换历史补丁输入或更新 `before.sha`、`after.sha`。
 
 ## Nav2 组件容器
 
@@ -94,7 +94,7 @@ test -x "$container" && readlink -f "$container"
 
 ```bash
 python3 -m pytest -q src/ylhb_mobile_bridge/test
-python3 scripts/smoke_robot_platform_v1.py
+python3 src/ylhb_mobile_bridge/test/smoke_robot_platform_v1.py
 ```
 
-管理端与车端使用同一份[设备协议](docs/protocol/robot-platform-v1.md)。修改协议时从管理端仓库同步并检查两份文件一致。
+设备协议由[管理平台仓库](https://github.com/xingbaoxie/Intelligent-Power-Inspection/blob/dev/docs/protocol/robot-platform-v1.md)统一维护。联调时请核对对应平台版本的 `docs/protocol/robot-platform-v1.md`，本仓库不再保存副本。

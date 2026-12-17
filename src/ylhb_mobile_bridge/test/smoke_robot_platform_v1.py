@@ -21,7 +21,7 @@ from ylhb_mobile_bridge.platform_store import (
 
 
 def deployment_payload() -> tuple[dict, bytes, bytes, bytes]:
-    route = copy.deepcopy(load_route_file(Path(__file__).parents[1] / "src/ylhb_mobile_bridge/test/fixtures/patrol_routes.json"))
+    route = copy.deepcopy(load_route_file(Path(__file__).resolve().parent / "fixtures/patrol_routes.json"))
     pgm = b"P5\n4 3\n255\n" + bytes([254]) * 12
     route.update({"version": 3, "map": {"yaml": "site_map.yaml", "image": "site_map.pgm", "resolution": 0.025, "origin": [-7.07, -13.3, 0.0], "width": 4, "height": 3, "image_sha256": sha256(pgm)}})
     route["start_pose"].update({"frame_id": "map", "location": {"type": "map_pose", "frame_id": "map", **route["start_pose"]["pose"]}})

@@ -13,12 +13,8 @@ from ylhb_mobile_bridge import patrol_route_store
 get_route = patrol_route_store.get_route
 load_route_file = patrol_route_store.load_route_file
 validate_route_file = patrol_route_store.validate_route_file
-TEST_ROUTE_PATH = (
-    Path(__file__).resolve().parents[1]
-    / "test"
-    / "fixtures"
-    / "patrol_routes.json"
-)
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+TEST_ROUTE_PATH = FIXTURES / "patrol_routes.json"
 
 
 def valid_route_data():
@@ -161,17 +157,19 @@ def test_v3_requires_complete_map_identity_and_valid_keepout_polygon():
     expect_validation_error(data, "area must not be zero")
 
 
-def test_route_map_tool_blocks_incomplete_keepout_polygons():
-    tool = (
-        Path(__file__).resolve().parents[3]
-        / "tools"
-        / "route_map_tool"
-        / "route_map_tool.html"
-    ).read_text(encoding="utf-8")
+def test_v3_keepout_requires_at_least_three_points():
+    data = valid_v3_route_data()
+    polygon = [{"x": 0.0, "y": 0.0}, {"x": 1.0, "y": 0.0}]
+    data["keepout_zones"] = [{
+        "id": "keepout_001",
+        "type": "hard_keepout",
+        "enabled": True,
+        "polygon": polygon,
+    }]
+    expect_validation_error(data, "polygon must contain at least 3 points")
 
-    assert "zone.polygon.length < 3" in tool
-    assert "至少需要 3 个顶点" in tool
-    assert "两点线段不能作为禁行区导出" in tool
+    polygon.append({"x": 0.0, "y": 1.0})
+    assert validate_route_file(data)["keepout_zones"][0]["polygon"] == polygon
 
 
 def test_v3_map_binding_rejects_changed_pgm(tmp_path):
@@ -194,7 +192,8 @@ def test_v3_map_binding_rejects_changed_pgm(tmp_path):
 
 def test_v3_route_safety_keeps_start_safe_and_marks_nearby_target(tmp_path):
     root = Path(__file__).resolve().parents[3]
-    route = json.loads((root / "maps/route_patrol_001.json").read_text())
+    maps_dir = FIXTURES / "maps"
+    route = json.loads((maps_dir / "route_patrol_001.json").read_text())
     point = route["targets"][0]["pose"]
     # Put a small zone just outside the padded forward edge of this test vehicle.
     x, y = point["x"] + 0.37, point["y"]
@@ -219,8 +218,8 @@ controller_server:
     )
     result = subprocess.run(
         [
-            sys.executable, "scripts/validate_route_safety.py",
-            "--map", "maps/my_map.yaml",
+            sys.executable, "tools/validate_route_safety.py",
+            "--map", str(maps_dir / "my_map.yaml"),
             "--route", str(path), "--report",
             "--nav2-params", str(nav2_params),
             "--warn-distance", "0.20",
