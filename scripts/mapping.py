@@ -103,7 +103,7 @@ class MappingOperations:
                     self.start_goal_worker(row["id"], request["params"], recover=True)
 
     def navigation_asset(self, verify=False):
-        config = self.root.parent / "navigation" / "selected.json"
+        config = self.root.parent / "maps" / "selected.json"
         if not config.exists():
             return None
         asset = json.loads(config.read_text())
@@ -161,7 +161,7 @@ class MappingOperations:
         if not asset or asset["assetId"] != asset_id:
             raise OperationError(409, "MAP_NOT_STAGED")
         base = self.launch_command()
-        prefix = self.root.parent / "navigation" / asset_id / asset["name"]
+        prefix = self.root.parent / "maps" / asset_id / asset["name"]
         if base[2].endswith("/slam_base.launch.py"):
             profile_path = os.environ.get("INSPECTION_ROBOT_BRINGUP_PROFILE")
             profile = json.loads(Path(profile_path).read_text()) if profile_path else {}
@@ -513,7 +513,7 @@ class MappingOperations:
         image = selected.get("image", selected["name"] + ".pgm")
         if image != manifest.get("pgmName"):
             return None
-        directory = self.root.parent / "navigation" / selected["assetId"]
+        directory = self.root.parent / "maps" / selected["assetId"]
         files = matching_files((directory / (selected["name"] + ".yaml"), directory / image), selected)
         if not files:
             raise OperationError(409, "MAP_FILE_MISMATCH")
@@ -631,7 +631,7 @@ class MappingOperations:
             folder.mkdir()
             if kind == "MAP_STAGE":
                 from stage_map import stage_map
-                stage_map(self.root.parent / "navigation", params["mapAssetId"],
+                stage_map(self.root.parent / "maps", params["mapAssetId"],
                           saved_maps=self.saved_maps, log=self.node.get_logger().info)
             elif kind == "SET_INITIAL_POSE":
                 with self.lock:
@@ -672,7 +672,7 @@ class MappingOperations:
                 if kind == "MAP_LOAD" and params.get("deploymentId"):
                     from inspection_robot_bridge.platform_cloud_client import PlatformCloudClient
                     from inspection_robot_bridge.platform_store import DeploymentStore
-                    store = DeploymentStore(Path(os.environ.get("INSPECTION_ROBOT_PATROL_STORE") or self.root / "deployments-cache"))
+                    store = DeploymentStore(Path(os.environ.get("INSPECTION_ROBOT_PATROL_STORE") or self.root.parent / "deployments"))
                     client = PlatformCloudClient(store, None, os.environ["INSPECTION_ROBOT_DEVICE_ID"], "",
                                                  token=Path(os.environ["INSPECTION_ROBOT_DEVICE_TOKEN_FILE"]).read_text().strip())
                     if not client.configured:

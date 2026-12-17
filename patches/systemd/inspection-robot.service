@@ -1,0 +1,17 @@
+[Unit]
+Description=Inspection Robot observer in MentorPi
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/inspection-robot/observer.env
+EnvironmentFile=-%t/inspection-robot.env
+# Refuse legacy observation-only installations before entering MentorPi.
+ExecCondition=/usr/bin/test "${INSPECTION_ROBOT_NAV_EVALUATION}" != 1
+ExecStart=/usr/bin/docker exec -u ubuntu -e INSPECTION_ROBOT_PREVIEW_PORT -e INSPECTION_ROBOT_PREVIEW_HOST -e INSPECTION_ROBOT_PREVIEW_CERT -e INSPECTION_ROBOT_PREVIEW_KEY -e INSPECTION_ROBOT_PATROL_ENABLED -e INSPECTION_ROBOT_PATROL_STORE -e INSPECTION_CLOUD_ENABLED -e INSPECTION_IMAGE_UPLOAD_ENABLED -e INSPECTION_IMAGE_MIN_FREE_BYTES -e INSPECTION_IMAGE_UPLOAD_SNAPSHOT_MAX_BYTES -e INSPECTION_ROBOT_BRINGUP_PROFILE -e INSPECTION_ROBOT_MAPPING_DIR -e INSPECTION_ROBOT_SINGLE_GOAL_LINK_TIMEOUT_SEC -e INSPECTION_ROBOT_OPERATIONS_TOKEN_FILE -e INSPECTION_CLOUD_ALLOW_HTTP -e INSPECTION_CLOUD_BASE_URL -e INSPECTION_CLOUD_CA_FILE -e INSPECTION_ROBOT_DEVICE_ID -e INSPECTION_ROBOT_DEVICE_TOKEN_FILE -e INSPECTION_ROBOT_HEARTBEAT_URL MentorPi bash -c "source /home/ubuntu/ros2_ws/install/setup.bash && exec python3 /home/ubuntu/shared/inspection-robot/app/observer.py"
+ExecStop=/usr/bin/docker exec -u ubuntu MentorPi pkill -TERM -f "^python3 /home/ubuntu/shared/inspection-robot/app/observer.py$"
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

@@ -8,7 +8,7 @@
 
 | 文件 | 用途 | 现场核验结果 |
 |---|---|---|
-| [rosorin-observer.service](systemd/rosorin-observer.service) | 宿主机用户级 systemd 服务，负责在 MentorPi 中启停观察节点并传入运行环境 | 宿主机服务为 active。安装位置和配置见[工程说明](../README.md#车端部署与只读检查) |
+| [inspection-robot.service](systemd/inspection-robot.service) | 宿主机用户级 systemd 服务，负责在 MentorPi 中启停观察节点并传入运行环境 | 宿主机服务为 active。安装位置和配置见[工程说明](../README.md#车端部署与只读检查) |
 | [factory-v7.patch](navigation/factory-v7.patch) | 将管理端接入原厂二维导航，调整启动检查、禁行区边距和单点导航行为树选择 | 功能已合入正式脚本。车端四个对应脚本与仓库版本的 SHA-256 一致。保留补丁用于追溯 A 版的输入 |
 | [teb-point1-a.patch](navigation/teb-point1-a.patch) | 在 V7 基础上调整 TEB 线速度、角速度和角加速度限制，切换到独立的 A 版目录 | 车端保留 A 版，供生成 B 版使用。当前导航入口已指向 B 版 |
 | [point1-b.patch](navigation/point1-b/point1-b.patch) | 调整定位、控制器、到点判定和行为树，加入反向大绕行检查 | 车端存在 B 版目录和路径检查插件。A、B 两份历史映射脚本的摘要分别与构建清单一致 |
@@ -27,7 +27,7 @@
 
 1. 在匹配的 MentorPi、ROS 2 Humble 环境中使用构建目录副本。[compile.sh](navigation/point1-b/compile.sh) 将 [path_check.cpp](navigation/point1-b/path_check.cpp) 编译为同目录的 `librosorin_route_check_bt_node.so`。插件向行为树注册 `CheckRouteDetour`，检查规划路径是否先远离目标且绕行过大。它不承担碰撞检测。
 2. [stage.sh](navigation/point1-b/stage.sh) 只用于首次生成 B 版。它要求目标目录不存在，先检查原厂 `checksums`，再复制 A 版配置、启动文件和观察服务目录中的映射脚本。**已有 B 版的车端不要重跑，也不要删除现有目录来绕过检查。**
-3. 脚本实际读取 `/home/ubuntu/shared/rosorin-observer/rosorin_mapping.py`，不会自动选取历史副本 `rosorin_mapping.point1-a`。目前该路径已是合并后的正式脚本。重建时在隔离环境准备原始 A 版输入，按 [before.sha](navigation/point1-b/before.sha) 和 [after.sha](navigation/point1-b/after.sha) 校验全部文件。校验失败就停止，不要改写清单或覆盖现车正式脚本。
+3. 脚本实际读取 `/home/ubuntu/shared/rosorin-observer/rosorin_mapping.py`，不会自动选取历史副本 `rosorin_mapping.point1-a`。该路径仅适用于旧构建环境，当前业务入口位于 `inspection-robot/app/`。重建时在隔离环境准备原始 A 版输入，按 [before.sha](navigation/point1-b/before.sha) 和 [after.sha](navigation/point1-b/after.sha) 校验全部文件。校验失败就停止，不要改写清单或覆盖现车正式脚本。
 4. 构建产物包括 `navigation-point1-b/` 和 `rosorin_mapping.point1-b`。暂存成功只说明文件及插件加载检查通过，正式脚本版本和现场导航仍需独立验收。
 
 ## 重编第三方组件

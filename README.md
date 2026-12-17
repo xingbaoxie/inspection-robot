@@ -11,7 +11,7 @@
 | [单点导航](scripts/single_goal.py)与[禁行区](scripts/keepout.py) | 现场 Nav2 目标、取消、失联保护和禁行过滤 |
 | [巡检适配器](scripts/patrol.py) | 执行冻结路线、到点拍照和结果回传 |
 | [共享 Python 包](src/inspection_robot_bridge/) | 校验路线与地图、持久化作业、云通信、照片及地图上传 |
-| [观察节点服务](patches/systemd/rosorin-observer.service) | 从 MentorPi 宿主机监督适配器 |
+| [观察节点服务](patches/systemd/inspection-robot.service) | 从 MentorPi 宿主机监督适配器 |
 | [补丁与重建说明](patches/README.md) | 车端部署状态、版本依赖和重编译注意事项 |
 
 ## 车端部署与只读检查
@@ -29,9 +29,11 @@ source install/setup.bash
 python3 src/inspection_robot_bridge/test/smoke_robot_platform_v1.py
 ```
 
-将 `scripts/observer.py` 部署为 `/home/ubuntu/shared/rosorin-observer/observer.py`。同目录配套脚本为 `mapping.py`、`patrol.py`、`single_goal.py`、`route_plan.py`、`stage_map.py`、`keepout.py`、`keepout.launch.py` 和 `generate_keepout_mask.py`。IMU 补偿由厂商外设启动链加载。
+将 `scripts/observer.py` 部署为 `/home/ubuntu/shared/inspection-robot/app/observer.py`。同目录配套脚本为 `mapping.py`、`patrol.py`、`single_goal.py`、`route_plan.py`、`stage_map.py`、`keepout.py`、`keepout.launch.py` 和 `generate_keepout_mask.py`。IMU 补偿由厂商外设启动链加载 `app/imu_bias.py`。共享包 `inspection_robot_bridge/` 放在 `app/` 中或安装到已加载的工作空间。
 
-在宿主机 `pi` 用户下，将 [rosorin-observer.service](patches/systemd/rosorin-observer.service) 放入 `~/.config/systemd/user/`，临时联调也可放入 `$XDG_RUNTIME_DIR/systemd/user/`。持久配置放在 `~/.config/rosorin/observer.env`，`$XDG_RUNTIME_DIR/rosorin-observer.env` 可从现场覆盖。令牌文件须可由容器运行用户读取；设备令牌与现场作业令牌各自配置，实际值留在现场。
+车端根目录为 `/home/ubuntu/shared/inspection-robot`。令牌与启动配置放在 `config/`，`INSPECTION_ROBOT_MAPPING_DIR` 指向 `data/operations`，选中地图放在 `data/maps`，部署缓存默认使用 `data/deployments`。正式巡检若指定了 `INSPECTION_ROBOT_PATROL_STORE`，须迁移已有数据并继续使用该持久目录。切换前停止旧观察服务，不能同时运行两个实例。
+
+在宿主机 `pi` 用户下，将 [inspection-robot.service](patches/systemd/inspection-robot.service) 放入 `~/.config/systemd/user/`，临时联调也可放入 `$XDG_RUNTIME_DIR/systemd/user/`。持久配置放在 `~/.config/inspection-robot/observer.env`，`$XDG_RUNTIME_DIR/inspection-robot.env` 可从现场覆盖。令牌文件须可由容器运行用户读取；设备令牌与现场作业令牌各自配置，实际值留在现场。
 
 | 能力 | 环境变量 |
 | --- | --- |
@@ -42,12 +44,12 @@ python3 src/inspection_robot_bridge/test/smoke_robot_platform_v1.py
 | 旧观察环境 | 仍设置 `INSPECTION_ROBOT_NAV_EVALUATION=1` 时阻止启动。现场需保持只观察时请保留原版服务和脚本 |
 | 正式巡检与照片回传 | `INSPECTION_ROBOT_PATROL_ENABLED=true`、`INSPECTION_CLOUD_ENABLED=true`、持久目录 `INSPECTION_ROBOT_PATROL_STORE`，带拍照点时启用 `INSPECTION_IMAGE_UPLOAD_ENABLED=true` |
 
-在现场空闲时停止已有的手工观察进程，再执行 `systemctl --user daemon-reload` 和 `systemctl --user start rosorin-observer`。只读检查使用 `systemctl --user status rosorin-observer` 和 `journalctl --user -u rosorin-observer`。默认监听回环地址。局域网测试车使用 HTTP 直连：设置 `INSPECTION_ROBOT_PREVIEW_HOST` 为车端局域网地址，清除 `INSPECTION_ROBOT_PREVIEW_CERT`、`INSPECTION_ROBOT_PREVIEW_KEY` 和 `INSPECTION_CLOUD_CA_FILE`，启用 `INSPECTION_CLOUD_ALLOW_HTTP=1`。管理端读取车端 HTTP 18086，`INSPECTION_ROBOT_HEARTBEAT_URL` 与 `INSPECTION_CLOUD_BASE_URL` 指向车端可达的管理端 HTTP 入口。用 `/live` 核对里程、雷达、IMU、RGB 的更新时间，用 `/preview.jpg` 检查新画面，以平台收到的新心跳判断在线。厂商建图或导航可独立运行。
+在现场空闲时停止已有的手工观察进程，再执行 `systemctl --user daemon-reload` 和 `systemctl --user start inspection-robot`。只读检查使用 `systemctl --user status inspection-robot` 和 `journalctl --user -u inspection-robot`。默认监听回环地址。局域网测试车使用 HTTP 直连：设置 `INSPECTION_ROBOT_PREVIEW_HOST` 为车端局域网地址，清除 `INSPECTION_ROBOT_PREVIEW_CERT`、`INSPECTION_ROBOT_PREVIEW_KEY` 和 `INSPECTION_CLOUD_CA_FILE`，启用 `INSPECTION_CLOUD_ALLOW_HTTP=1`。管理端读取车端 HTTP 18086，`INSPECTION_ROBOT_HEARTBEAT_URL` 与 `INSPECTION_CLOUD_BASE_URL` 指向车端可达的管理端 HTTP 入口。用 `/live` 核对里程、雷达、IMU、RGB 的更新时间，用 `/preview.jpg` 检查新画面，以平台收到的新心跳判断在线。厂商建图或导航可独立运行。
 
 ## 建图、导航与巡检
 
 1. 建图前核对驱动和会话归属。已有厂商建图时可从网页保存并上传，地图经平台审核后供路线使用。平台结束作业只停止本会话持有的进程组。
-2. 「建图管理 → 现场建图」先暂存所选地图，再加载导航。设备把 YAML、PGM 暂存在 `INSPECTION_ROBOT_MAPPING_DIR` 同级的 `navigation/<assetId>/`；`selected.json` 记录资产 ID、文件名和摘要。地图摘要匹配且 map_server 就绪后，现场人员在自由区域核对并确认初始位姿，再检查 AMCL 和 TF。
+2. 「建图管理 → 现场建图」先暂存所选地图，再加载导航。设备把 YAML、PGM 暂存在 `INSPECTION_ROBOT_MAPPING_DIR` 同级的 `maps/<assetId>/`；`selected.json` 记录资产 ID、文件名和摘要。地图摘要匹配且 map_server 就绪后，现场人员在自由区域核对并确认初始位姿，再检查 AMCL 和 TF。
 3. 正式巡检绑定不可变的路线和部署 ID，车端收到 START 时按需下载。普通路线绑定所选地图，带禁行区的路线须使用同一部署加载导航和过滤器。平台允许受管任务后，再由现场人员在已定位、Nav2 就绪的条件下启动。
 4. 单点目标和取消都按 UUID 对账。心跳失联时由车端按配置取消原目标；是否停稳还需核对新鲜低速里程和现场状态。现场运动由操作员执行，同一时刻只使用一套控制入口。
 
