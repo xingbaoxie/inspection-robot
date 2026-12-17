@@ -21,7 +21,7 @@
 
 - **V7** 以 2026-12-16 当时的车端观察服务为基线，涉及 `observer.py`、`rosorin_mapping.py`、`rosorin_keepout.py`、`rosorin_single_goal.py`。不要再向现有正式脚本打此补丁。
 - **A 版** 需要原厂 `navigation/config`、`navigation/launch` 和 V7 的 `rosorin_mapping.py` 副本。保留原厂目录，单独生成 `navigation-point1-a`。缺少历史输入时，先恢复匹配的快照。
-- **B 版** 以指定 A 版为输入。当前 [mapping.py](../scripts/mapping.py) 指向 `/home/ubuntu/shared/rosorin-original-20261216a/navigation-point1-b`。准备导航会检查启动文件、参数、行为树及 `lib/librosorin_route_check_bt_node.so`，缺失时会报 `FACTORY_NAV_MISSING`。
+- **B 版** 以指定 A 版为输入。当前 [mapping.py](../scripts/mapping.py) 指向 `/home/ubuntu/shared/inspection-robot/navigation/point1-b`。准备导航会检查启动文件、参数、行为树及 `lib/librosorin_route_check_bt_node.so`，缺失时会报 `FACTORY_NAV_MISSING`。
 
 ### B 版构建约束
 
@@ -71,3 +71,20 @@ grep -hE '/lib(teb_local_planner|costmap_converter)\.so' /proc/[0-9]*/maps 2>/de
 | 运行中的 `aurora930_node` | `5c678429c0992cc6d148d14d463fe31e72e2f3b0931d48b014932ab0580c00c1` |
 
 发布前保留可回滚的上一版。现场由操作员在无巡检任务时核对定位、禁行区、导航准备与退出，再按现场流程验收避障和巡检。出现库加载失败、节点异常退出或传感器数据中断时，停止验收并恢复已验证版本。
+
+## 已有 Point1 B 的目录迁移
+
+在 MentorPi 内确认没有活动建图、导航或巡检任务，备份旧目录、服务及数据。已有 2026-12-16 的 B 版时，用 [迁移工具](../tools/relocate_point1_b.py) 从 `/home/ubuntu/shared/rosorin-original-20261216a/navigation-point1-b` 复制到 `/home/ubuntu/shared/inspection-robot/navigation/point1-b`。目标已存在时工具拒绝覆盖。它校验 8 个文件，仅替换 3 个 launch 文件与 nav2_params.yaml 中的 5 处绝对路径，保留旧树。无需重打补丁或重编插件。
+
+切换观察服务前检查插件加载、两份行为树路径、当前地图摘要及禁行区启动模板。宿主机用 `systemctl --user status inspection-robot` 和 `journalctl --user -u inspection-robot -n 50` 检查服务与心跳。现场人员在管理端点击「准备导航」并完成定位后，在已加载 ROS 环境的 MentorPi 内只读检查。
+
+```bash
+source /home/ubuntu/ros2_ws/install/setup.bash
+ros2 node list
+ros2 topic hz /scan_raw
+ros2 run tf2_ros tf2_echo map base_link
+ros2 lifecycle get /bt_navigator
+ros2 action info /navigate_to_pose
+```
+
+持续输出的命令用 Ctrl+C 结束。确认雷达持续更新、定位变换稳定、导航节点 active 且目标动作只有一个服务端。发现重复节点、地图错位、插件加载错误或 TF 缺失时，停止验收，不下发目标。若需回滚，先退出导航，确认无活动任务，停止新服务并备份切换后新增的数据，恢复匹配的脚本、数据、IMU 启动路径及旧服务配置，避免两套服务同时运行。

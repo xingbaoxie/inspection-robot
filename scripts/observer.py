@@ -545,7 +545,9 @@ class Observer(Node):
                 self.scans.append((time.monotonic(), msg))
 
     def update_launches(self):
-        from mapping import FACTORY_BRINGUP, FACTORY_NAV
+        from mapping import FACTORY_BRINGUP
+        # Manual launches from the rollback tree must still block a second stack.
+        legacy = Path("/home/ubuntu/shared/rosorin-original-20261216a")
         launches, drivers = [], []
         parents, launch_names = {}, {}
         driver_names = {"aurora930_node": "RGB-D", "ldlidar_stl_ros2_node": "雷达",
@@ -573,7 +575,8 @@ class Observer(Node):
                     launch_names[pid] = " ".join(args[index+2:index+4])
                     mode = expected.get(tuple(args[index+2:index+4]))
                     if args[index+2:index+3] in (["/home/ubuntu/ros2_ws/src/navigation/launch/include/bringup.launch.py"],
-                                                [str(FACTORY_BRINGUP)], [str(FACTORY_NAV.parent / "factory.launch.py")],
+                                                [str(FACTORY_BRINGUP)], [str(legacy / "factory.launch.py")],
+                                                [str(legacy / "navigation-point1-b/launch/include/bringup.launch.py")],
                                                 [str(Path(__file__).with_name("keepout.launch.py"))]):
                         mode = "厂商导航"
                     if mode:

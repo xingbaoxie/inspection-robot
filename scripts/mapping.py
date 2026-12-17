@@ -14,7 +14,7 @@ import time
 from uuid import UUID
 
 
-FACTORY_NAV = Path("/home/ubuntu/shared/rosorin-original-20261216a/navigation-point1-b")
+FACTORY_NAV = Path("/home/ubuntu/shared/inspection-robot/navigation/point1-b")
 FACTORY_BRINGUP = FACTORY_NAV / "launch/include/bringup.launch.py"
 
 # Platform arrival checks are independent of Nav2 controller tolerances.
