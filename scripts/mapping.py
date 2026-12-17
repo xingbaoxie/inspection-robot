@@ -63,13 +63,13 @@ class MappingOperations:
                          "rosorin_filter_lifecycle")
         }
         self.single_goal = single_goal
-        if os.getenv("ROSORIN_NAV_EVALUATION") == "1":
+        if os.getenv("INSPECTION_ROBOT_NAV_EVALUATION") == "1":
             raise RuntimeError("Legacy observation-only environment is incompatible with Point1 B")
         self.goal_cancellations = {}
         self.patrol_active = False
         self.plans = None
         if single_goal:
-            from rosorin_route_plan import RoutePlans
+            from route_plan import RoutePlans
             self.plans = RoutePlans(self)
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
@@ -163,7 +163,7 @@ class MappingOperations:
         base = self.launch_command()
         prefix = self.root.parent / "navigation" / asset_id / asset["name"]
         if base[2].endswith("/slam_base.launch.py"):
-            profile_path = os.environ.get("ROSORIN_BRINGUP_PROFILE")
+            profile_path = os.environ.get("INSPECTION_ROBOT_BRINGUP_PROFILE")
             profile = json.loads(Path(profile_path).read_text()) if profile_path else {}
             if (profile.get("HOST") != "/" or profile.get("MACHINE_TYPE") != "ROSOrin_Mecanum"
                     or self.node.count_publishers("/imu") != 1
@@ -195,7 +195,7 @@ class MappingOperations:
             return ["ros2", "launch", "/home/ubuntu/ros2_ws/src/slam/launch/include/slam_base.launch.py"]
         if drivers or any(fresh) or self.node.count_publishers("/scan_raw") or self.node.count_publishers("/odom"):
             raise OperationError(409, "BASE_PARTIALLY_ACTIVE")
-        if not os.environ.get("ROSORIN_BRINGUP_PROFILE"):
+        if not os.environ.get("INSPECTION_ROBOT_BRINGUP_PROFILE"):
             raise OperationError(409, "BASE_NOT_READY")
         return ["ros2", "launch", "slam", "slam.launch.py", "enable_save:=false"]
 
@@ -386,7 +386,7 @@ class MappingOperations:
             raise OperationError(409, "NAV_OR_LINK_UNAVAILABLE")
 
     def filter_ready(self, binding):
-        from rosorin_keepout import filters_connected
+        from keepout import filters_connected
         if not filters_connected(self.node, binding["topic"]):
             with self.node.lock:
                 self.node.filter_applied = False
@@ -505,7 +505,7 @@ class MappingOperations:
                 yield prefix.with_suffix(".yaml"), prefix.with_suffix(".pgm")
 
     def deployment_map_files(self, selected, manifest):
-        from rosorin_stage_map import matching_files
+        from stage_map import matching_files
 
         if (manifest.get("mapAssetId") != selected["assetId"]
                 or manifest.get("mapImageSha256") != selected["pgmSha256"]):
@@ -630,7 +630,7 @@ class MappingOperations:
             folder = self.root / op_id
             folder.mkdir()
             if kind == "MAP_STAGE":
-                from rosorin_stage_map import stage_map
+                from stage_map import stage_map
                 stage_map(self.root.parent / "navigation", params["mapAssetId"],
                           saved_maps=self.saved_maps, log=self.node.get_logger().info)
             elif kind == "SET_INITIAL_POSE":
@@ -670,11 +670,11 @@ class MappingOperations:
                 deployment = None
                 binding = None
                 if kind == "MAP_LOAD" and params.get("deploymentId"):
-                    from ylhb_mobile_bridge.platform_cloud_client import PlatformCloudClient
-                    from ylhb_mobile_bridge.platform_store import DeploymentStore
-                    store = DeploymentStore(Path(os.environ.get("ROSORIN_PATROL_STORE") or self.root / "deployments-cache"))
-                    client = PlatformCloudClient(store, None, os.environ["ROSORIN_DEVICE_ID"], "",
-                                                 token=Path(os.environ["ROSORIN_DEVICE_TOKEN_FILE"]).read_text().strip())
+                    from inspection_robot_bridge.platform_cloud_client import PlatformCloudClient
+                    from inspection_robot_bridge.platform_store import DeploymentStore
+                    store = DeploymentStore(Path(os.environ.get("INSPECTION_ROBOT_PATROL_STORE") or self.root / "deployments-cache"))
+                    client = PlatformCloudClient(store, None, os.environ["INSPECTION_ROBOT_DEVICE_ID"], "",
+                                                 token=Path(os.environ["INSPECTION_ROBOT_DEVICE_TOKEN_FILE"]).read_text().strip())
                     if not client.configured:
                         raise OperationError(409, "DEVICE_HTTPS_NOT_CONFIGURED")
                     selected = self.navigation_asset(verify=True)
@@ -691,12 +691,12 @@ class MappingOperations:
                     command = self.navigation_command(params["mapAssetId"]) if kind == "MAP_LOAD" else self.launch_command()
                     launch_env = {**os.environ, "need_compile": "False"}
                     if command[2] in ("slam", str(FACTORY_BRINGUP)):
-                        profile = json.loads(Path(os.environ["ROSORIN_BRINGUP_PROFILE"]).read_text())
+                        profile = json.loads(Path(os.environ["INSPECTION_ROBOT_BRINGUP_PROFILE"]).read_text())
                         for key in ("MACHINE_TYPE", "LIDAR_TYPE", "DEPTH_CAMERA_TYPE", "HOST", "MASTER"):
                             launch_env[key] = profile[key]
                     if deployment:
-                        from rosorin_keepout import prepare
-                        profile = json.loads(Path(os.environ["ROSORIN_BRINGUP_PROFILE"]).read_text())
+                        from keepout import prepare
+                        profile = json.loads(Path(os.environ["INSPECTION_ROBOT_BRINGUP_PROFILE"]).read_text())
                         if profile.get("HOST") != "/" or profile.get("MACHINE_TYPE") != "ROSOrin_Mecanum":
                             raise ValueError("KEEPOUT_PROFILE_UNSUPPORTED")
                         launch_env.update({k: profile[k] for k in ("MACHINE_TYPE", "HOST", "MASTER")})

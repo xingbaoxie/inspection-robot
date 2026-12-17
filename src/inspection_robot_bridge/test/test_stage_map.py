@@ -8,15 +8,15 @@ import sys
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
-from rosorin_stage_map import stage_map
+from stage_map import stage_map
 
 
 def test_stage_map_preserves_last_selection_on_corrupt_download(tmp_path, monkeypatch):
     token = tmp_path / "device"
     token.write_text("test-device-key")
-    monkeypatch.setenv("ROSORIN_DEVICE_TOKEN_FILE", str(token))
-    monkeypatch.setenv("YLHB_CLOUD_BASE_URL", "https://device.test")
-    monkeypatch.delenv("YLHB_CLOUD_CA_FILE", raising=False)
+    monkeypatch.setenv("INSPECTION_ROBOT_DEVICE_TOKEN_FILE", str(token))
+    monkeypatch.setenv("INSPECTION_CLOUD_BASE_URL", "https://device.test")
+    monkeypatch.delenv("INSPECTION_CLOUD_CA_FILE", raising=False)
     pgm = b"P5\n2 2\n255\n" + bytes([0, 254, 205, 0])
     yaml = b"image: room.pgm\nresolution: 0.05\norigin: [1, 2, 0]\nfree_thresh: 0.196\noccupied_thresh: 0.65\n"
     manifest = dict(id="map_room", filesReady=True, status="AVAILABLE",
@@ -31,7 +31,7 @@ def test_stage_map_preserves_last_selection_on_corrupt_download(tmp_path, monkey
         requests.append(part)
         return io.BytesIO(parts[part])
 
-    monkeypatch.setattr("rosorin_stage_map.urllib.request.urlopen", fetch)
+    monkeypatch.setattr("stage_map.urllib.request.urlopen", fetch)
     root = tmp_path / "navigation"
     original = tmp_path / "mapping" / "save"
     original.mkdir(parents=True)

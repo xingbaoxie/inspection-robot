@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from ylhb_mobile_bridge import patrol_route_store
+from inspection_robot_bridge import patrol_route_store
 
 
 get_route = patrol_route_store.get_route

@@ -9,9 +9,9 @@ from pathlib import Path
 
 import yaml
 
-from ylhb_mobile_bridge.platform_cloud_client import CloudRequestError, PlatformCloudClient
-from ylhb_mobile_bridge.patrol_route_store import load_route_file
-from ylhb_mobile_bridge.platform_store import (
+from inspection_robot_bridge.platform_cloud_client import CloudRequestError, PlatformCloudClient
+from inspection_robot_bridge.patrol_route_store import load_route_file
+from inspection_robot_bridge.platform_store import (
     DeploymentStore,
     PlatformStoreError,
     canonical_json,
@@ -74,14 +74,14 @@ def main() -> None:
         class Bridge:
             def enqueue_cloud_command(self, _command): pass
             def cloud_status_snapshot(self): return {"health": {}}
-        os.environ.pop("YLHB_CLOUD_BASE_URL", None)
-        os.environ.pop("YLHB_CLOUD_ROBOT_TOKEN", None)
-        os.environ["YLHB_CLOUD_ENABLED"] = "true"
+        os.environ.pop("INSPECTION_CLOUD_BASE_URL", None)
+        os.environ.pop("INSPECTION_CLOUD_ROBOT_TOKEN", None)
+        os.environ["INSPECTION_CLOUD_ENABLED"] = "true"
         unconfigured = PlatformCloudClient(store, Bridge(), "robot-001", "boot-1")
         assert unconfigured.status()["state"] == "UNCONFIGURED"
         assert unconfigured.status()["desiredEnabled"] is False
-        os.environ["YLHB_CLOUD_BASE_URL"] = "https://user:secret@example.com/bridge?token=hidden"
-        os.environ["YLHB_CLOUD_ROBOT_TOKEN"] = "never-export-this"
+        os.environ["INSPECTION_CLOUD_BASE_URL"] = "https://user:secret@example.com/bridge?token=hidden"
+        os.environ["INSPECTION_CLOUD_ROBOT_TOKEN"] = "never-export-this"
         downloader = PlatformCloudClient(store, Bridge(), "robot-001", "boot-1")
         assert downloader.status()["serverBaseUrl"] == "https://example.com/bridge"
         downloader.set_enabled(False)

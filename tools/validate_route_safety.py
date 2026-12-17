@@ -10,8 +10,8 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src" / "ylhb_mobile_bridge"))
-from ylhb_mobile_bridge.patrol_route_store import (  # noqa: E402
+sys.path.insert(0, str(ROOT / "src" / "inspection_robot_bridge"))
+from inspection_robot_bridge.patrol_route_store import (  # noqa: E402
     segments_intersect,
     validate_route_map_binding,
 )

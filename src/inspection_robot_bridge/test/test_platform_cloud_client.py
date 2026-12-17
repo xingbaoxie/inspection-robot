@@ -8,14 +8,14 @@ from types import SimpleNamespace
 import pytest
 from PIL import Image
 
-from ylhb_mobile_bridge.platform_cloud_client import PlatformCloudClient
-from ylhb_mobile_bridge.platform_store import DeploymentStore, canonical_json
-from ylhb_mobile_bridge.map_upload import (
+from inspection_robot_bridge.platform_cloud_client import PlatformCloudClient
+from inspection_robot_bridge.platform_store import DeploymentStore, canonical_json
+from inspection_robot_bridge.map_upload import (
     MapUploadWorker,
     content_identity_sha256,
     normalized_map_identity,
 )
-from ylhb_mobile_bridge.patrol_route_store import (
+from inspection_robot_bridge.patrol_route_store import (
     validate_route_file,
     validate_route_map_binding,
 )
@@ -87,8 +87,8 @@ class FakeResponse:
 
 
 def make_client(monkeypatch):
-    monkeypatch.setenv('YLHB_CLOUD_BASE_URL', 'https://cloud.example')
-    monkeypatch.setenv('YLHB_CLOUD_ROBOT_TOKEN', 'secret')
+    monkeypatch.setenv('INSPECTION_CLOUD_BASE_URL', 'https://cloud.example')
+    monkeypatch.setenv('INSPECTION_CLOUD_ROBOT_TOKEN', 'secret')
     bridge = SimpleNamespace(
         network_status=FakeNetworkStatusProvider(),
         local_confirm_start_readiness=lambda: {
@@ -192,7 +192,7 @@ def test_heartbeat_payload_does_not_include_local_network_diagnostics(monkeypatc
 def test_successful_cloud_request_records_egress_without_changing_request(monkeypatch):
     client = make_client(monkeypatch)
     monkeypatch.setattr(
-        'ylhb_mobile_bridge.platform_cloud_client.urllib.request.urlopen',
+        'inspection_robot_bridge.platform_cloud_client.urllib.request.urlopen',
         lambda *_args, **_kwargs: FakeResponse(),
     )
 
@@ -221,7 +221,7 @@ def test_event_upload_rejects_missing_identity_instead_of_filling_context(monkey
 
 
 def test_map_upload_identity_snapshot_and_persistent_states(tmp_path, monkeypatch):
-    monkeypatch.setenv('YLHB_MAP_UPLOAD_ENABLED', 'false')
+    monkeypatch.setenv('INSPECTION_MAP_UPLOAD_ENABLED', 'false')
     maps = tmp_path / 'maps'
     maps.mkdir()
     yaml_path = maps / 'my_map.yaml'
@@ -278,7 +278,7 @@ def test_map_upload_identity_snapshot_and_persistent_states(tmp_path, monkeypatc
     assert uploaded_again['task_id'] != retried['task_id']
     assert store.map_upload(uploaded_again['task_id'])['map_asset_id'] == ''
 
-    monkeypatch.setenv('YLHB_MAP_UPLOAD_SNAPSHOT_MAX_BYTES', '1')
+    monkeypatch.setenv('INSPECTION_MAP_UPLOAD_SNAPSHOT_MAX_BYTES', '1')
     limited = MapUploadWorker(DeploymentStore(tmp_path / 'limited'), 'robot-1')
     with pytest.raises(ValueError, match='disk limit'):
         limited.enqueue(
@@ -307,8 +307,8 @@ def test_start_command_task_id_can_be_restored_without_changing_start_contract(t
 
 
 def _command_client(tmp_path, monkeypatch):
-    monkeypatch.setenv('YLHB_CLOUD_BASE_URL', 'https://cloud.example')
-    monkeypatch.setenv('YLHB_CLOUD_ROBOT_TOKEN', 'secret')
+    monkeypatch.setenv('INSPECTION_CLOUD_BASE_URL', 'https://cloud.example')
+    monkeypatch.setenv('INSPECTION_CLOUD_ROBOT_TOKEN', 'secret')
     store = DeploymentStore(tmp_path / 'platform')
     queued = []
     bridge = SimpleNamespace(
@@ -422,11 +422,11 @@ def test_unknown_start_mode_is_rejected_before_persistence(tmp_path):
 
 
 def test_inspection_image_is_persisted_deduplicated_and_removed_after_success(tmp_path, monkeypatch):
-    from ylhb_mobile_bridge.inspection_image_upload import InspectionImageUploadWorker
+    from inspection_robot_bridge.inspection_image_upload import InspectionImageUploadWorker
 
-    monkeypatch.setenv('YLHB_INSPECTION_IMAGE_UPLOAD_ENABLED', 'true')
-    monkeypatch.setenv('YLHB_CLOUD_BASE_URL', 'https://cloud.example')
-    monkeypatch.setenv('YLHB_CLOUD_ROBOT_TOKEN', 'secret')
+    monkeypatch.setenv('INSPECTION_IMAGE_UPLOAD_ENABLED', 'true')
+    monkeypatch.setenv('INSPECTION_CLOUD_BASE_URL', 'https://cloud.example')
+    monkeypatch.setenv('INSPECTION_CLOUD_ROBOT_TOKEN', 'secret')
     store = DeploymentStore(tmp_path / 'platform')
     worker = InspectionImageUploadWorker(store, 'robot-1')
     request = {
@@ -459,14 +459,14 @@ def test_inspection_image_is_persisted_deduplicated_and_removed_after_success(tm
 
 
 def test_inspection_image_retry_reuses_file_and_idempotency_key(tmp_path, monkeypatch):
-    from ylhb_mobile_bridge.inspection_image_upload import (
+    from inspection_robot_bridge.inspection_image_upload import (
         InspectionImageUploadError,
         InspectionImageUploadWorker,
     )
 
-    monkeypatch.setenv('YLHB_INSPECTION_IMAGE_UPLOAD_ENABLED', 'true')
-    monkeypatch.setenv('YLHB_CLOUD_BASE_URL', 'https://cloud.example')
-    monkeypatch.setenv('YLHB_CLOUD_ROBOT_TOKEN', 'secret')
+    monkeypatch.setenv('INSPECTION_IMAGE_UPLOAD_ENABLED', 'true')
+    monkeypatch.setenv('INSPECTION_CLOUD_BASE_URL', 'https://cloud.example')
+    monkeypatch.setenv('INSPECTION_CLOUD_ROBOT_TOKEN', 'secret')
     store = DeploymentStore(tmp_path / 'platform')
     worker = InspectionImageUploadWorker(store, 'robot-1')
     created = worker.enqueue({
@@ -492,7 +492,7 @@ def test_inspection_image_retry_reuses_file_and_idempotency_key(tmp_path, monkey
 
 
 def test_moving_image_longest_edge_is_resized_but_arrival_jpeg_is_unchanged():
-    from ylhb_mobile_bridge.inspection_image_upload import prepare_inspection_image
+    from inspection_robot_bridge.inspection_image_upload import prepare_inspection_image
 
     source = io.BytesIO()
     Image.new('RGB', (600, 1200), color=(1, 2, 3)).save(source, format='JPEG', quality=90)
@@ -598,7 +598,7 @@ def test_deployment_hashes_raw_route_and_publishes_next_local_route(tmp_path, mo
 
 
 def test_read_only_client_rejects_delivery_and_skips_recovery(monkeypatch):
-    monkeypatch.setenv("YLHB_CLOUD_READ_ONLY", "true")
+    monkeypatch.setenv("INSPECTION_CLOUD_READ_ONLY", "true")
     client = make_client(monkeypatch)
     acknowledgments = []
     monkeypatch.setattr(client, "_request", lambda *args: acknowledgments.append(args))

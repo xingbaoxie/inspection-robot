@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
-from ylhb_mobile_bridge.platform_store import PlatformStoreError
+from inspection_robot_bridge.platform_store import PlatformStoreError
 
 
 class RosorinPatrol:

@@ -123,19 +123,19 @@ class MapUploadWorker:
     def __init__(self, store, robot_id: str):
         self.store = store
         self.robot_id = robot_id
-        self.base_url = os.environ.get("YLHB_CLOUD_BASE_URL", "").rstrip("/")
-        self.token = os.environ.get("YLHB_CLOUD_ROBOT_TOKEN", "")
-        self.enabled = os.environ.get("YLHB_MAP_UPLOAD_ENABLED", "true").lower() in TRUE_VALUES
-        self.yaml_max = _env_int("YLHB_MAP_UPLOAD_YAML_MAX_BYTES", 1024 * 1024)
-        self.pgm_max = _env_int("YLHB_MAP_UPLOAD_PGM_MAX_BYTES", 100 * 1024 * 1024)
-        self.request_max = _env_int("YLHB_MAP_UPLOAD_REQUEST_MAX_BYTES", 110 * 1024 * 1024)
-        self.connect_timeout = _env_float("YLHB_MAP_UPLOAD_CONNECT_TIMEOUT_SEC", 10.0)
-        self.read_timeout = _env_float("YLHB_MAP_UPLOAD_READ_TIMEOUT_SEC", 60.0)
-        self.retry_base = _env_float("YLHB_MAP_UPLOAD_RETRY_BASE_SEC", 2.0)
-        self.retry_max = _env_float("YLHB_MAP_UPLOAD_RETRY_MAX_SEC", 300.0)
-        self.retention = _env_float("YLHB_MAP_UPLOAD_SUCCESS_RETENTION_SEC", 86400.0)
-        self.success_keep = _env_int("YLHB_MAP_UPLOAD_SUCCESS_KEEP", 2)
-        self.disk_max = _env_int("YLHB_MAP_UPLOAD_SNAPSHOT_MAX_BYTES", 1024 * 1024 * 1024)
+        self.base_url = os.environ.get("INSPECTION_CLOUD_BASE_URL", "").rstrip("/")
+        self.token = os.environ.get("INSPECTION_CLOUD_ROBOT_TOKEN", "")
+        self.enabled = os.environ.get("INSPECTION_MAP_UPLOAD_ENABLED", "true").lower() in TRUE_VALUES
+        self.yaml_max = _env_int("INSPECTION_MAP_UPLOAD_YAML_MAX_BYTES", 1024 * 1024)
+        self.pgm_max = _env_int("INSPECTION_MAP_UPLOAD_PGM_MAX_BYTES", 100 * 1024 * 1024)
+        self.request_max = _env_int("INSPECTION_MAP_UPLOAD_REQUEST_MAX_BYTES", 110 * 1024 * 1024)
+        self.connect_timeout = _env_float("INSPECTION_MAP_UPLOAD_CONNECT_TIMEOUT_SEC", 10.0)
+        self.read_timeout = _env_float("INSPECTION_MAP_UPLOAD_READ_TIMEOUT_SEC", 60.0)
+        self.retry_base = _env_float("INSPECTION_MAP_UPLOAD_RETRY_BASE_SEC", 2.0)
+        self.retry_max = _env_float("INSPECTION_MAP_UPLOAD_RETRY_MAX_SEC", 300.0)
+        self.retention = _env_float("INSPECTION_MAP_UPLOAD_SUCCESS_RETENTION_SEC", 86400.0)
+        self.success_keep = _env_int("INSPECTION_MAP_UPLOAD_SUCCESS_KEEP", 2)
+        self.disk_max = _env_int("INSPECTION_MAP_UPLOAD_SNAPSHOT_MAX_BYTES", 1024 * 1024 * 1024)
         self.snapshot_root = self.store.root / "map_upload_snapshots"
         self.snapshot_root.mkdir(parents=True, exist_ok=True)
         self._stop = threading.Event()
@@ -144,7 +144,7 @@ class MapUploadWorker:
         self.current_task_id = ""
         try:
             self._context = None if self.base_url.startswith("http://") else ssl.create_default_context(
-                cafile=os.environ.get("YLHB_CLOUD_CA_FILE") or None
+                cafile=os.environ.get("INSPECTION_CLOUD_CA_FILE") or None
             )
         except OSError:
             self._context = ssl.create_default_context()
@@ -342,7 +342,7 @@ class MapUploadWorker:
 
     def _upload(self, record: Dict[str, Any]) -> Dict[str, Any]:
         parsed = urllib.parse.urlsplit(self.base_url)
-        allow_http = os.getenv("YLHB_CLOUD_ALLOW_HTTP") == "1" and parsed.scheme == "http"
+        allow_http = os.getenv("INSPECTION_CLOUD_ALLOW_HTTP") == "1" and parsed.scheme == "http"
         if not parsed.hostname or (parsed.scheme != "https" and not allow_http):
             raise MapUploadError("cloud URL must use HTTPS", retryable=False)
         yaml_path, pgm_path = Path(record["yaml_path"]), Path(record["pgm_path"])

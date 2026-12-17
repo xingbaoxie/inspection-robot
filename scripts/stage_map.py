@@ -36,11 +36,11 @@ def matching_files(paths, asset):
 def stage_map(root, asset_id, saved_maps=None, log=None):
     if not re.fullmatch(r"map_[a-zA-Z0-9_]+", asset_id):
         raise ValueError("INVALID_MAP_ID")
-    base = os.environ["YLHB_CLOUD_BASE_URL"].rstrip("/")
-    if not base.startswith(("https://", "http://") if os.getenv("YLHB_CLOUD_ALLOW_HTTP") == "1" else "https://"):
+    base = os.environ["INSPECTION_CLOUD_BASE_URL"].rstrip("/")
+    if not base.startswith(("https://", "http://") if os.getenv("INSPECTION_CLOUD_ALLOW_HTTP") == "1" else "https://"):
         raise ValueError("HTTPS_REQUIRED")
-    tls = ssl.create_default_context(cafile=os.environ.get("YLHB_CLOUD_CA_FILE") or None) if base.startswith("https://") else None
-    token = Path(os.environ["ROSORIN_DEVICE_TOKEN_FILE"]).read_text().strip()
+    tls = ssl.create_default_context(cafile=os.environ.get("INSPECTION_CLOUD_CA_FILE") or None) if base.startswith("https://") else None
+    token = Path(os.environ["INSPECTION_ROBOT_DEVICE_TOKEN_FILE"]).read_text().strip()
 
     def fetch(part, limit):
         request = urllib.request.Request(f"{base}/robot-api/v1/maps/{asset_id}/{part}",

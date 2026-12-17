@@ -63,22 +63,22 @@ class CloudRequestError(RuntimeError):
 class PlatformCloudClient:
     def __init__(self, store, bridge, robot_id: str, boot_id: str, *, token=None):
         self.store, self.bridge, self.robot_id, self.boot_id = store, bridge, robot_id, boot_id
-        self.base_url = os.environ.get("YLHB_CLOUD_BASE_URL", "").rstrip("/")
-        self.read_only = os.getenv("YLHB_CLOUD_READ_ONLY", "false").strip().lower() in TRUE_VALUES
-        self.token = os.environ.get("YLHB_CLOUD_ROBOT_TOKEN", "") if token is None else token
-        self.configured = _safe_server_url(self.base_url).startswith(("https://", "http://") if os.getenv("YLHB_CLOUD_ALLOW_HTTP") == "1" else "https://") and bool(self.token)
-        default_enabled = os.environ.get("YLHB_CLOUD_ENABLED", "false").strip().lower() in TRUE_VALUES
+        self.base_url = os.environ.get("INSPECTION_CLOUD_BASE_URL", "").rstrip("/")
+        self.read_only = os.getenv("INSPECTION_CLOUD_READ_ONLY", "false").strip().lower() in TRUE_VALUES
+        self.token = os.environ.get("INSPECTION_CLOUD_ROBOT_TOKEN", "") if token is None else token
+        self.configured = _safe_server_url(self.base_url).startswith(("https://", "http://") if os.getenv("INSPECTION_CLOUD_ALLOW_HTTP") == "1" else "https://") and bool(self.token)
+        default_enabled = os.environ.get("INSPECTION_CLOUD_ENABLED", "false").strip().lower() in TRUE_VALUES
         override = self.store.cloud_state("cloud_enabled_override", "").strip().lower()
         self.desired_enabled = self.configured and ((override == "true") if override in {"true", "false"} else default_enabled)
-        self.timeout = float(os.environ.get("YLHB_CLOUD_REQUEST_TIMEOUT_SEC", "10"))
-        self.idle_heartbeat = float(os.environ.get("YLHB_CLOUD_IDLE_HEARTBEAT_SEC", "3"))
-        self.active_heartbeat = float(os.environ.get("YLHB_CLOUD_ACTIVE_HEARTBEAT_SEC", "1"))
-        self.max_backoff = float(os.environ.get("YLHB_CLOUD_MAX_BACKOFF_SEC", "30"))
+        self.timeout = float(os.environ.get("INSPECTION_CLOUD_REQUEST_TIMEOUT_SEC", "10"))
+        self.idle_heartbeat = float(os.environ.get("INSPECTION_CLOUD_IDLE_HEARTBEAT_SEC", "3"))
+        self.active_heartbeat = float(os.environ.get("INSPECTION_CLOUD_ACTIVE_HEARTBEAT_SEC", "1"))
+        self.max_backoff = float(os.environ.get("INSPECTION_CLOUD_MAX_BACKOFF_SEC", "30"))
         self.local_confirm_timeout = max(
             1.0,
-            float(os.environ.get("YLHB_CLOUD_LOCAL_CONFIRM_TIMEOUT_SEC", "1800")),
+            float(os.environ.get("INSPECTION_CLOUD_LOCAL_CONFIRM_TIMEOUT_SEC", "1800")),
         )
-        self.software_version = os.environ.get("YLHB_SOFTWARE_VERSION", "unknown")
+        self.software_version = os.environ.get("INSPECTION_SOFTWARE_VERSION", "unknown")
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
@@ -87,7 +87,7 @@ class PlatformCloudClient:
         self._last_successful_egress: Dict[str, Any] = {}
         config_error = ""
         try:
-            self._context = None if self.base_url.startswith("http://") else ssl.create_default_context(cafile=os.environ.get("YLHB_CLOUD_CA_FILE") or None)
+            self._context = None if self.base_url.startswith("http://") else ssl.create_default_context(cafile=os.environ.get("INSPECTION_CLOUD_CA_FILE") or None)
         except OSError as exc:
             self._context = ssl.create_default_context()
             self.configured = False

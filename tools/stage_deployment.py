@@ -5,8 +5,8 @@ import os
 from pathlib import Path
 import re
 
-from ylhb_mobile_bridge.platform_cloud_client import PlatformCloudClient
-from ylhb_mobile_bridge.platform_store import DeploymentStore
+from inspection_robot_bridge.platform_cloud_client import PlatformCloudClient
+from inspection_robot_bridge.platform_store import DeploymentStore
 
 
 def main():
@@ -16,10 +16,10 @@ def main():
     args = parser.parse_args()
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", args.deployment_id):
         parser.error("invalid deployment ID")
-    if not os.environ.get("YLHB_CLOUD_ROBOT_TOKEN"):
-        os.environ["YLHB_CLOUD_ROBOT_TOKEN"] = Path(os.environ["ROSORIN_DEVICE_TOKEN_FILE"]).read_text().strip()
+    if not os.environ.get("INSPECTION_CLOUD_ROBOT_TOKEN"):
+        os.environ["INSPECTION_CLOUD_ROBOT_TOKEN"] = Path(os.environ["INSPECTION_ROBOT_DEVICE_TOKEN_FILE"]).read_text().strip()
     store = DeploymentStore(args.store)
-    client = PlatformCloudClient(store, None, os.environ["ROSORIN_DEVICE_ID"], "")
+    client = PlatformCloudClient(store, None, os.environ["INSPECTION_ROBOT_DEVICE_ID"], "")
     if not client.configured:
         parser.error("configure the HTTPS Bridge, CA and device credential")
     result = client.download_deployment(args.deployment_id)

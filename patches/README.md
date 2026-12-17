@@ -19,9 +19,9 @@
 
 历史演进顺序为 **原厂导航接入 V7 → Point1 A → Point1 B**。这条路径只用于恢复历史构建环境。日常更新正式脚本时，使用 [scripts](../scripts/) 中的合并版本，单独核对与车端的差异。
 
-- **V7** 以 2026-12-16 当时的车端观察服务为基线，涉及 `observer.py`（仓库名为 `rosorin_observer.py`）、`rosorin_mapping.py`、`rosorin_keepout.py`、`rosorin_single_goal.py`。不要再向现有正式脚本打此补丁。
+- **V7** 以 2026-12-16 当时的车端观察服务为基线，涉及 `observer.py`、`rosorin_mapping.py`、`rosorin_keepout.py`、`rosorin_single_goal.py`。不要再向现有正式脚本打此补丁。
 - **A 版** 需要原厂 `navigation/config`、`navigation/launch` 和 V7 的 `rosorin_mapping.py` 副本。保留原厂目录，单独生成 `navigation-point1-a`。缺少历史输入时，先恢复匹配的快照。
-- **B 版** 以指定 A 版为输入。当前 [rosorin_mapping.py](../scripts/rosorin_mapping.py) 指向 `/home/ubuntu/shared/rosorin-original-20261216a/navigation-point1-b`。准备导航会检查启动文件、参数、行为树及 `lib/librosorin_route_check_bt_node.so`，缺失时会报 `FACTORY_NAV_MISSING`。
+- **B 版** 以指定 A 版为输入。当前 [mapping.py](../scripts/mapping.py) 指向 `/home/ubuntu/shared/rosorin-original-20261216a/navigation-point1-b`。准备导航会检查启动文件、参数、行为树及 `lib/librosorin_route_check_bt_node.so`，缺失时会报 `FACTORY_NAV_MISSING`。
 
 ### B 版构建约束
 

@@ -11,7 +11,7 @@ from nav_msgs.msg import Path
 from rclpy.action import ActionClient
 from rclpy.qos import DurabilityPolicy, QoSProfile
 
-from rosorin_mapping import OperationError
+from mapping import OperationError
 
 
 def stamp_ns(stamp):

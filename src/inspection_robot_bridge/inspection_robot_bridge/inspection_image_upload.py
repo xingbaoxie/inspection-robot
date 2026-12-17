@@ -84,22 +84,22 @@ class InspectionImageUploadWorker:
     def __init__(self, store, robot_id: str):
         self.store = store
         self.robot_id = robot_id
-        self.base_url = os.environ.get("YLHB_CLOUD_BASE_URL", "").rstrip("/")
-        self.token = os.environ.get("YLHB_CLOUD_ROBOT_TOKEN", "")
+        self.base_url = os.environ.get("INSPECTION_CLOUD_BASE_URL", "").rstrip("/")
+        self.token = os.environ.get("INSPECTION_CLOUD_ROBOT_TOKEN", "")
         self.enabled = (
-            os.environ.get("YLHB_INSPECTION_IMAGE_UPLOAD_ENABLED", "false")
+            os.environ.get("INSPECTION_IMAGE_UPLOAD_ENABLED", "false")
             .strip().lower() in TRUE_VALUES
         )
         self.image_max = _env_int(
-            "YLHB_INSPECTION_IMAGE_UPLOAD_MAX_BYTES", 20 * 1024 * 1024
+            "INSPECTION_IMAGE_UPLOAD_MAX_BYTES", 20 * 1024 * 1024
         )
         self.disk_max = _env_int(
-            "YLHB_INSPECTION_IMAGE_UPLOAD_SNAPSHOT_MAX_BYTES",
+            "INSPECTION_IMAGE_UPLOAD_SNAPSHOT_MAX_BYTES",
             2 * 1024 * 1024 * 1024,
         )
-        self.min_free = _env_int("YLHB_INSPECTION_IMAGE_MIN_FREE_BYTES", 0)
-        self.timeout = _env_float("YLHB_CLOUD_REQUEST_TIMEOUT_SEC", 10.0)
-        self.retry_max = _env_float("YLHB_CLOUD_MAX_BACKOFF_SEC", 30.0)
+        self.min_free = _env_int("INSPECTION_IMAGE_MIN_FREE_BYTES", 0)
+        self.timeout = _env_float("INSPECTION_CLOUD_REQUEST_TIMEOUT_SEC", 10.0)
+        self.retry_max = _env_float("INSPECTION_CLOUD_MAX_BACKOFF_SEC", 30.0)
         self.snapshot_root = self.store.root / "inspection_image_upload_snapshots"
         self.snapshot_root.mkdir(parents=True, exist_ok=True)
         self._stop = threading.Event()
@@ -109,7 +109,7 @@ class InspectionImageUploadWorker:
         self._capture_error = ""
         try:
             self._context = None if self.base_url.startswith("http://") else ssl.create_default_context(
-                cafile=os.environ.get("YLHB_CLOUD_CA_FILE") or None
+                cafile=os.environ.get("INSPECTION_CLOUD_CA_FILE") or None
             )
         except OSError:
             self._context = ssl.create_default_context()
@@ -315,7 +315,7 @@ class InspectionImageUploadWorker:
 
     def _upload(self, record: Dict[str, Any]) -> Dict[str, Any]:
         parsed = urllib.parse.urlsplit(self.base_url)
-        allow_http = os.getenv("YLHB_CLOUD_ALLOW_HTTP") == "1" and parsed.scheme == "http"
+        allow_http = os.getenv("INSPECTION_CLOUD_ALLOW_HTTP") == "1" and parsed.scheme == "http"
         if not parsed.hostname or (parsed.scheme != "https" and not allow_http):
             raise InspectionImageUploadError(
                 "cloud URL must use HTTPS", retryable=False

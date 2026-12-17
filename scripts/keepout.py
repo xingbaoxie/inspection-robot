@@ -8,7 +8,7 @@ from pathlib import Path
 import yaml
 
 from generate_keepout_mask import make_pixels, mask_yaml
-from ylhb_mobile_bridge.patrol_route_store import validate_route_map_binding
+from inspection_robot_bridge.patrol_route_store import validate_route_map_binding
 
 
 def configured_radius(config):
@@ -98,7 +98,7 @@ def prepare(folder, deployment, selected, vendor, command):
     geometry = struct.pack("<IIfddd", width, height, res, *grid["origin"])
     binding = dict(maskSha=hashlib.sha256(geometry + mask).hexdigest(), routeSha=digest, topic=topic, zones=len(zones), configuredEnvelopeM=radius, entry=entry, arguments=args)
     (folder / "binding.json").write_text(json.dumps(binding))
-    return ["ros2", "launch", str(Path(__file__).with_name("rosorin_keepout.launch.py")),
+    return ["ros2", "launch", str(Path(__file__).with_name("keepout.launch.py")),
             "bundle:=" + str(folder)], binding
 
 

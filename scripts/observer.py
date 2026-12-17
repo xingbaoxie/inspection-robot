@@ -220,7 +220,7 @@ class Observer(Node):
             self.nav_goals[action] = any(goal.status in (1, 2, 3) for goal in msg.status_list)
 
     def validate_initial_pose(self, params):
-        from rosorin_mapping import OperationError
+        from mapping import OperationError
         with self.lock:
             if not self.map_snapshot or self.map_revision != params["revision"]:
                 raise OperationError(409, "MAP_CHANGED")
@@ -241,7 +241,7 @@ class Observer(Node):
                 raise OperationError(422, "INVALID_MAP_POSE")
 
     def set_initial_pose(self, params, on_ack, session_current):
-        from rosorin_mapping import OperationError
+        from mapping import OperationError
 
         token = object()
         request = SetInitialPose.Request()
@@ -545,7 +545,7 @@ class Observer(Node):
                 self.scans.append((time.monotonic(), msg))
 
     def update_launches(self):
-        from rosorin_mapping import FACTORY_BRINGUP, FACTORY_NAV
+        from mapping import FACTORY_BRINGUP, FACTORY_NAV
         launches, drivers = [], []
         parents, launch_names = {}, {}
         driver_names = {"aurora930_node": "RGB-D", "ldlidar_stl_ros2_node": "雷达",
@@ -574,7 +574,7 @@ class Observer(Node):
                     mode = expected.get(tuple(args[index+2:index+4]))
                     if args[index+2:index+3] in (["/home/ubuntu/ros2_ws/src/navigation/launch/include/bringup.launch.py"],
                                                 [str(FACTORY_BRINGUP)], [str(FACTORY_NAV.parent / "factory.launch.py")],
-                                                [str(Path(__file__).with_name("rosorin_keepout.launch.py"))]):
+                                                [str(Path(__file__).with_name("keepout.launch.py"))]):
                         mode = "厂商导航"
                     if mode:
                         launches.append(dict(mode=mode, pid=int(proc.name)))
@@ -807,7 +807,7 @@ def snapshot_handler(node, operations=None):
         timeout = 4
 
         def operation_request(self, write=False):
-            from rosorin_mapping import OperationError
+            from mapping import OperationError
             try:
                 if not operations:
                     raise OperationError(503, "OPERATIONS_DISABLED")
@@ -894,40 +894,40 @@ class LanObserverServer(ThreadingHTTPServer):
 
 
 def main():
-    robot = os.environ["ROSORIN_DEVICE_ID"]
-    token = Path(os.environ["ROSORIN_DEVICE_TOKEN_FILE"]).read_text().strip()
-    url = os.environ["ROSORIN_HEARTBEAT_URL"]
+    robot = os.environ["INSPECTION_ROBOT_DEVICE_ID"]
+    token = Path(os.environ["INSPECTION_ROBOT_DEVICE_TOKEN_FILE"]).read_text().strip()
+    url = os.environ["INSPECTION_ROBOT_HEARTBEAT_URL"]
     boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
     rclpy.init()
     node = Observer()
     operations = None
-    if os.getenv("ROSORIN_OPERATIONS_TOKEN_FILE"):
-        from rosorin_mapping import MappingOperations
-        from ylhb_mobile_bridge.platform_store import DeploymentStore
-        from ylhb_mobile_bridge.map_upload import MapUploadWorker
-        root = Path(os.environ["ROSORIN_MAPPING_DIR"])
+    if os.getenv("INSPECTION_ROBOT_OPERATIONS_TOKEN_FILE"):
+        from mapping import MappingOperations
+        from inspection_robot_bridge.platform_store import DeploymentStore
+        from inspection_robot_bridge.map_upload import MapUploadWorker
+        root = Path(os.environ["INSPECTION_ROBOT_MAPPING_DIR"])
         uploader = MapUploadWorker(DeploymentStore(root / "upload"), robot)
         uploader.token = token
         uploader.start()
         single_goal = None
-        if os.getenv("ROSORIN_SINGLE_GOAL_LINK_TIMEOUT_SEC"):
-            from rosorin_single_goal import SingleGoal
-            timeout = float(os.environ["ROSORIN_SINGLE_GOAL_LINK_TIMEOUT_SEC"])
+        if os.getenv("INSPECTION_ROBOT_SINGLE_GOAL_LINK_TIMEOUT_SEC"):
+            from single_goal import SingleGoal
+            timeout = float(os.environ["INSPECTION_ROBOT_SINGLE_GOAL_LINK_TIMEOUT_SEC"])
             if not math.isfinite(timeout) or timeout <= 0:
                 raise ValueError("Invalid single-goal link timeout")
             single_goal = SingleGoal(node, timeout)
-        operations = MappingOperations(node, root, Path(os.environ["ROSORIN_OPERATIONS_TOKEN_FILE"]).read_text().strip(),
+        operations = MappingOperations(node, root, Path(os.environ["INSPECTION_ROBOT_OPERATIONS_TOKEN_FILE"]).read_text().strip(),
                                        uploader, single_goal)
-    host = os.getenv("ROSORIN_PREVIEW_HOST") or "127.0.0.1"
-    address = (host, int(os.getenv("ROSORIN_PREVIEW_PORT", "18086")))
+    host = os.getenv("INSPECTION_ROBOT_PREVIEW_HOST") or "127.0.0.1"
+    address = (host, int(os.getenv("INSPECTION_ROBOT_PREVIEW_PORT", "18086")))
     handler = snapshot_handler(node, operations)
-    if not (os.getenv("ROSORIN_PREVIEW_CERT") or os.getenv("ROSORIN_PREVIEW_KEY")):
+    if not (os.getenv("INSPECTION_ROBOT_PREVIEW_CERT") or os.getenv("INSPECTION_ROBOT_PREVIEW_KEY")):
         server = ThreadingHTTPServer(address, handler)
     else:
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        tls.load_cert_chain(os.environ["ROSORIN_PREVIEW_CERT"], os.environ["ROSORIN_PREVIEW_KEY"])
+        tls.load_cert_chain(os.environ["INSPECTION_ROBOT_PREVIEW_CERT"], os.environ["INSPECTION_ROBOT_PREVIEW_KEY"])
         server = LanObserverServer(address, handler, tls)
-    heartbeat_tls = ssl.create_default_context(cafile=os.getenv("YLHB_CLOUD_CA_FILE")) if url.startswith("https://") else None
+    heartbeat_tls = ssl.create_default_context(cafile=os.getenv("INSPECTION_CLOUD_CA_FILE")) if url.startswith("https://") else None
     stopped = threading.Event()
 
     def heartbeat():
@@ -935,7 +935,7 @@ def main():
         last_success = None
         while not stopped.is_set():
             node.update_launches()
-            body = {"robotId": robot, "bootId": boot, "softwareVersion": "rosorin-observer/1",
+            body = {"robotId": robot, "bootId": boot, "softwareVersion": "inspection-robot/1",
                     "state": "idle", "protocolVersion": "1.0", "latestLocalEventSequence": 0,
                     "acceptCommands": False, "health": node.health(),
                     "capabilities": {"remoteImmediateStart": False, "localConfirmStart": False}}
@@ -973,15 +973,15 @@ def main():
 
     threading.Thread(target=server.serve_forever, daemon=True).start()
     patrol = client = images = None
-    if os.getenv("ROSORIN_PATROL_ENABLED", "false").lower() == "true":
-        from rosorin_patrol import RosorinPatrol
-        from ylhb_mobile_bridge.inspection_image_upload import InspectionImageUploadWorker
-        from ylhb_mobile_bridge.platform_cloud_client import PlatformCloudClient
+    if os.getenv("INSPECTION_ROBOT_PATROL_ENABLED", "false").lower() == "true":
+        from patrol import RosorinPatrol
+        from inspection_robot_bridge.inspection_image_upload import InspectionImageUploadWorker
+        from inspection_robot_bridge.platform_cloud_client import PlatformCloudClient
         if operations is None or operations.single_goal is None:
             raise ValueError("patrol requires managed navigation operations and the goal watchdog")
-        os.environ["YLHB_CLOUD_ROBOT_TOKEN"] = token
-        store = DeploymentStore(Path(os.environ["ROSORIN_PATROL_STORE"]))
-        os.environ.setdefault("YLHB_INSPECTION_IMAGE_MIN_FREE_BYTES", str(128 * 1024 * 1024))
+        os.environ["INSPECTION_CLOUD_ROBOT_TOKEN"] = token
+        store = DeploymentStore(Path(os.environ["INSPECTION_ROBOT_PATROL_STORE"]))
+        os.environ.setdefault("INSPECTION_IMAGE_MIN_FREE_BYTES", str(128 * 1024 * 1024))
         images = InspectionImageUploadWorker(store, robot)
         patrol = RosorinPatrol(operations, store, images, robot, boot, node.capture_checkpoint)
         client = PlatformCloudClient(store, patrol, robot, boot)

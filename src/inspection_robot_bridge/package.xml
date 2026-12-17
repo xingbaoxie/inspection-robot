@@ -1,9 +1,9 @@
 <?xml version="1.0"?>
 <package format="3">
-  <name>ylhb_mobile_bridge</name>
+  <name>inspection_robot_bridge</name>
   <version>0.1.0</version>
   <description>Map, deployment, and inspection upload support for the ROSOrin adapter.</description>
-  <maintainer email="dev@example.com">YLHB</maintainer>
+  <maintainer email="dev@example.com">Inspection Robot</maintainer>
   <license>MIT</license>
 
   <buildtool_depend>ament_python</buildtool_depend>

@@ -1,6 +1,6 @@
 from setuptools import setup
 
-package_name = 'ylhb_mobile_bridge'
+package_name = 'inspection_robot_bridge'
 
 setup(
     name=package_name,
@@ -12,7 +12,7 @@ setup(
     ],
     install_requires=['setuptools', 'Pillow', 'PyYAML'],
     zip_safe=True,
-    maintainer='YLHB',
+    maintainer='Inspection Robot',
     maintainer_email='dev@example.com',
     description='Map, deployment, and inspection upload support for the ROSOrin adapter.',
     license='MIT',

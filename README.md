@@ -6,11 +6,11 @@
 
 | 路径 | 用途 |
 | --- | --- |
-| [观察节点](scripts/rosorin_observer.py) | 心跳、实时地图、雷达、里程、IMU、RGB、电量和位姿 |
-| [受管建图与导航](scripts/rosorin_mapping.py) | 建图、地图保存与上传、导航会话 |
-| [单点导航](scripts/rosorin_single_goal.py)与[禁行区](scripts/rosorin_keepout.py) | 现场 Nav2 目标、取消、失联保护和禁行过滤 |
-| [巡检适配器](scripts/rosorin_patrol.py) | 执行冻结路线、到点拍照和结果回传 |
-| [共享 Python 包](src/ylhb_mobile_bridge/) | 校验路线与地图、持久化作业、云通信、照片及地图上传 |
+| [观察节点](scripts/observer.py) | 心跳、实时地图、雷达、里程、IMU、RGB、电量和位姿 |
+| [受管建图与导航](scripts/mapping.py) | 建图、地图保存与上传、导航会话 |
+| [单点导航](scripts/single_goal.py)与[禁行区](scripts/keepout.py) | 现场 Nav2 目标、取消、失联保护和禁行过滤 |
+| [巡检适配器](scripts/patrol.py) | 执行冻结路线、到点拍照和结果回传 |
+| [共享 Python 包](src/inspection_robot_bridge/) | 校验路线与地图、持久化作业、云通信、照片及地图上传 |
 | [观察节点服务](patches/systemd/rosorin-observer.service) | 从 MentorPi 宿主机监督适配器 |
 | [补丁与重建说明](patches/README.md) | 车端部署状态、版本依赖和重编译注意事项 |
 
@@ -20,41 +20,41 @@
 
 单点、巡检和返程使用 B 版默认行为树，可能触发清图、旋转和等待。平台检查里程计和雷达数据时效，结合 IMU 判断停稳，并在到点后复核定位和误差（0.10 m、0.35 rad）。这些检查不能替代独立的碰撞保护。带部署的导航会从冻结路线生成会话专用禁行区，普通地图直接加载 B 版。现场发布前须重新验收。
 
-在 MentorPi 容器中使用 `ubuntu` 用户，先加载厂商 ROS 工作空间。在独立工作空间构建共享包，确认适配器进程所在的 Python 环境可以导入 `ylhb_mobile_bridge`、`rclpy`、`cv_bridge`、`cv2`、Pillow 和 PyYAML。
+在 MentorPi 容器中使用 `ubuntu` 用户，先加载厂商 ROS 工作空间。在独立工作空间构建共享包，确认适配器进程所在的 Python 环境可以导入 `inspection_robot_bridge`、`rclpy`、`cv_bridge`、`cv2`、Pillow 和 PyYAML。
 
 ```bash
 source /home/ubuntu/ros2_ws/install/setup.bash
-colcon build --packages-select ylhb_mobile_bridge
+colcon build --packages-select inspection_robot_bridge
 source install/setup.bash
-python3 src/ylhb_mobile_bridge/test/smoke_robot_platform_v1.py
+python3 src/inspection_robot_bridge/test/smoke_robot_platform_v1.py
 ```
 
-将 `scripts/rosorin_observer.py` 部署为 `/home/ubuntu/shared/rosorin-observer/observer.py`。同目录配套脚本为 `rosorin_mapping.py`、`rosorin_patrol.py`、`rosorin_single_goal.py`、`rosorin_route_plan.py`、`rosorin_stage_map.py`、`rosorin_keepout.py`、`rosorin_keepout.launch.py` 和 `generate_keepout_mask.py`。IMU 补偿由厂商外设启动链加载。
+将 `scripts/observer.py` 部署为 `/home/ubuntu/shared/rosorin-observer/observer.py`。同目录配套脚本为 `mapping.py`、`patrol.py`、`single_goal.py`、`route_plan.py`、`stage_map.py`、`keepout.py`、`keepout.launch.py` 和 `generate_keepout_mask.py`。IMU 补偿由厂商外设启动链加载。
 
 在宿主机 `pi` 用户下，将 [rosorin-observer.service](patches/systemd/rosorin-observer.service) 放入 `~/.config/systemd/user/`，临时联调也可放入 `$XDG_RUNTIME_DIR/systemd/user/`。持久配置放在 `~/.config/rosorin/observer.env`，`$XDG_RUNTIME_DIR/rosorin-observer.env` 可从现场覆盖。令牌文件须可由容器运行用户读取；设备令牌与现场作业令牌各自配置，实际值留在现场。
 
 | 能力 | 环境变量 |
 | --- | --- |
-| 只读心跳和回环快照 | `ROSORIN_DEVICE_ID`、`ROSORIN_DEVICE_TOKEN_FILE`、`ROSORIN_HEARTBEAT_URL` |
-| 建图与地图上传 | `ROSORIN_OPERATIONS_TOKEN_FILE`、`ROSORIN_MAPPING_DIR`、`YLHB_CLOUD_BASE_URL`、`YLHB_CLOUD_CA_FILE` |
-| 无现成驱动时从冷启动建图 | `ROSORIN_BRINGUP_PROFILE` 指向已核对型号、雷达、相机、HOST、MASTER 的现场 JSON |
-| 单点导航和失联保护 | `ROSORIN_SINGLE_GOAL_LINK_TIMEOUT_SEC` |
-| 旧观察环境 | 仍设置 `ROSORIN_NAV_EVALUATION=1` 时阻止启动。现场需保持只观察时请保留原版服务和脚本 |
-| 正式巡检与照片回传 | `ROSORIN_PATROL_ENABLED=true`、`YLHB_CLOUD_ENABLED=true`、持久目录 `ROSORIN_PATROL_STORE`，带拍照点时启用 `YLHB_INSPECTION_IMAGE_UPLOAD_ENABLED=true` |
+| 只读心跳和回环快照 | `INSPECTION_ROBOT_DEVICE_ID`、`INSPECTION_ROBOT_DEVICE_TOKEN_FILE`、`INSPECTION_ROBOT_HEARTBEAT_URL` |
+| 建图与地图上传 | `INSPECTION_ROBOT_OPERATIONS_TOKEN_FILE`、`INSPECTION_ROBOT_MAPPING_DIR`、`INSPECTION_CLOUD_BASE_URL`、`INSPECTION_CLOUD_CA_FILE` |
+| 无现成驱动时从冷启动建图 | `INSPECTION_ROBOT_BRINGUP_PROFILE` 指向已核对型号、雷达、相机、HOST、MASTER 的现场 JSON |
+| 单点导航和失联保护 | `INSPECTION_ROBOT_SINGLE_GOAL_LINK_TIMEOUT_SEC` |
+| 旧观察环境 | 仍设置 `INSPECTION_ROBOT_NAV_EVALUATION=1` 时阻止启动。现场需保持只观察时请保留原版服务和脚本 |
+| 正式巡检与照片回传 | `INSPECTION_ROBOT_PATROL_ENABLED=true`、`INSPECTION_CLOUD_ENABLED=true`、持久目录 `INSPECTION_ROBOT_PATROL_STORE`，带拍照点时启用 `INSPECTION_IMAGE_UPLOAD_ENABLED=true` |
 
-在现场空闲时停止已有的手工观察进程，再执行 `systemctl --user daemon-reload` 和 `systemctl --user start rosorin-observer`。只读检查使用 `systemctl --user status rosorin-observer` 和 `journalctl --user -u rosorin-observer`。默认监听回环地址。局域网测试车使用 HTTP 直连：设置 `ROSORIN_PREVIEW_HOST` 为车端局域网地址，清除 `ROSORIN_PREVIEW_CERT`、`ROSORIN_PREVIEW_KEY` 和 `YLHB_CLOUD_CA_FILE`，启用 `YLHB_CLOUD_ALLOW_HTTP=1`。管理端读取车端 HTTP 18086，`ROSORIN_HEARTBEAT_URL` 与 `YLHB_CLOUD_BASE_URL` 指向车端可达的管理端 HTTP 入口。用 `/live` 核对里程、雷达、IMU、RGB 的更新时间，用 `/preview.jpg` 检查新画面，以平台收到的新心跳判断在线。厂商建图或导航可独立运行。
+在现场空闲时停止已有的手工观察进程，再执行 `systemctl --user daemon-reload` 和 `systemctl --user start rosorin-observer`。只读检查使用 `systemctl --user status rosorin-observer` 和 `journalctl --user -u rosorin-observer`。默认监听回环地址。局域网测试车使用 HTTP 直连：设置 `INSPECTION_ROBOT_PREVIEW_HOST` 为车端局域网地址，清除 `INSPECTION_ROBOT_PREVIEW_CERT`、`INSPECTION_ROBOT_PREVIEW_KEY` 和 `INSPECTION_CLOUD_CA_FILE`，启用 `INSPECTION_CLOUD_ALLOW_HTTP=1`。管理端读取车端 HTTP 18086，`INSPECTION_ROBOT_HEARTBEAT_URL` 与 `INSPECTION_CLOUD_BASE_URL` 指向车端可达的管理端 HTTP 入口。用 `/live` 核对里程、雷达、IMU、RGB 的更新时间，用 `/preview.jpg` 检查新画面，以平台收到的新心跳判断在线。厂商建图或导航可独立运行。
 
 ## 建图、导航与巡检
 
 1. 建图前核对驱动和会话归属。已有厂商建图时可从网页保存并上传，地图经平台审核后供路线使用。平台结束作业只停止本会话持有的进程组。
-2. 「建图管理 → 现场建图」先暂存所选地图，再加载导航。设备把 YAML、PGM 暂存在 `ROSORIN_MAPPING_DIR` 同级的 `navigation/<assetId>/`；`selected.json` 记录资产 ID、文件名和摘要。地图摘要匹配且 map_server 就绪后，现场人员在自由区域核对并确认初始位姿，再检查 AMCL 和 TF。
+2. 「建图管理 → 现场建图」先暂存所选地图，再加载导航。设备把 YAML、PGM 暂存在 `INSPECTION_ROBOT_MAPPING_DIR` 同级的 `navigation/<assetId>/`；`selected.json` 记录资产 ID、文件名和摘要。地图摘要匹配且 map_server 就绪后，现场人员在自由区域核对并确认初始位姿，再检查 AMCL 和 TF。
 3. 正式巡检绑定不可变的路线和部署 ID，车端收到 START 时按需下载。普通路线绑定所选地图，带禁行区的路线须使用同一部署加载导航和过滤器。平台允许受管任务后，再由现场人员在已定位、Nav2 就绪的条件下启动。
 4. 单点目标和取消都按 UUID 对账。心跳失联时由车端按配置取消原目标；是否停稳还需核对新鲜低速里程和现场状态。现场运动由操作员执行，同一时刻只使用一套控制入口。
 
-如需提前下载部署包，可手动运行 [部署包下载工具](tools/rosorin_stage_deployment.py)。下载步骤只接收和校验文件，导航加载、定位和启动巡检分别在现场完成。
+如需提前下载部署包，可手动运行 [部署包下载工具](tools/stage_deployment.py)。下载步骤只接收和校验文件，导航加载、定位和启动巡检分别在现场完成。
 
 ```bash
-python3 tools/rosorin_stage_deployment.py "$deployment_id" --store "$deployment_store"
+python3 tools/stage_deployment.py "$deployment_id" --store "$deployment_store"
 ```
 
 路线正式发布使用 v3，坐标系为 `map`，位置用米、yaw 用弧度。地图 YAML、PGM、栅格尺寸、分辨率、原点和摘要须匹配；起点和目标位置在 `start_pose`、`targets[]` 中定义，`routes[].target_ids` 指定巡检顺序。在管理平台的路线规划页面选择地图，编辑起点、巡检点和禁行区后导出路线 JSON。使用[路线安全校验工具](tools/validate_route_safety.py)检查外廓与禁行边界时，用同一份路线地图和现场一致的 Nav2 参数。
@@ -93,8 +93,8 @@ test -x "$container" && readlink -f "$container"
 安装共享包以及 pytest、Pillow、PyYAML 后，从仓库根目录执行：
 
 ```bash
-python3 -m pytest -q src/ylhb_mobile_bridge/test
-python3 src/ylhb_mobile_bridge/test/smoke_robot_platform_v1.py
+python3 -m pytest -q src/inspection_robot_bridge/test
+python3 src/inspection_robot_bridge/test/smoke_robot_platform_v1.py
 ```
 
 设备协议由[管理平台仓库](https://github.com/xingbaoxie/inspection-platform/blob/dev/docs/protocol/robot-platform-v1.md)统一维护。联调时请核对对应平台版本的 `docs/protocol/robot-platform-v1.md`，本仓库不再保存副本。
