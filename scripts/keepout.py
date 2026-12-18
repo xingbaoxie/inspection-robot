@@ -28,6 +28,31 @@ def configured_radius(config):
     return max(radii)
 
 
+def redirect_controller(folder, vendor, teb=None):
+    from fixed_path import LIBRARY, install_controller
+    folder.mkdir(parents=True, exist_ok=True)
+    if teb is None:
+        teb = yaml.safe_load((vendor / "config/nav2_controller_teb.yaml").read_text())
+    if LIBRARY.is_file():
+        install_controller(teb)
+    (folder / "teb.yaml").write_text(yaml.safe_dump(teb, sort_keys=False))
+    # Preserve vendor components/remappings. Only redirect exact, known include/config paths.
+    def adapt(source, replacements):
+        content = source.read_text()
+        for old, new in replacements:
+            if content.count(old) != 1:
+                raise ValueError("KEEPOUT_VENDOR_LAYOUT_CHANGED: " + source.name)
+            content = content.replace(old, new)
+        target = folder / source.name
+        target.write_text(content)
+        return str(target)
+    includes = vendor / "launch/include"
+    base = adapt(includes / "navigation_base.launch.py", [("parameters=[controller_param]", f"parameters=[{str(folder/'teb.yaml')!r}]")])
+    bringup = adapt(includes / "bringup.launch.py", [
+        ("os.path.join(navigation_package_path, 'launch/include/navigation_base.launch.py')", repr(base))])
+    return bringup
+
+
 def prepare(folder, deployment, selected, vendor, command):
     manifest = deployment["manifest"]
     raw = Path(deployment["routePath"]).read_bytes()
@@ -77,22 +102,7 @@ def prepare(folder, deployment, selected, vendor, command):
         raise ValueError("KEEPOUT_CONTROLLER_LAYOUT_CHANGED")
     teb["local_costmap"] = config["local_costmap"]
     (folder / "params.yaml").write_text(yaml.safe_dump(config, sort_keys=False))
-    (folder / "teb.yaml").write_text(yaml.safe_dump(teb, sort_keys=False))
-    # Preserve vendor components/remappings. Only redirect exact, known include/config paths.
-    def adapt(source, replacements):
-        content = source.read_text()
-        for old, new in replacements:
-            if content.count(old) != 1:
-                raise ValueError("KEEPOUT_VENDOR_LAYOUT_CHANGED: " + source.name)
-            content = content.replace(old, new)
-        target = folder / source.name
-        target.write_text(content)
-        return str(target)
-    includes = vendor / "launch/include"
-    base = adapt(includes / "navigation_base.launch.py", [("parameters=[controller_param]", f"parameters=[{str(folder/'teb.yaml')!r}]")])
-    bringup = adapt(includes / "bringup.launch.py", [
-        ("os.path.join(navigation_package_path, 'launch/include/navigation_base.launch.py')", repr(base))])
-    entry = bringup
+    entry = redirect_controller(folder, vendor, teb)
     args = [a for a in command[3:] if not a.startswith("params_file:=")] + ["params_file:=" + str(folder / "params.yaml")]
     mask = b"".join(pixels[i:i + width] for i in range(len(pixels) - width, -1, -width))
     geometry = struct.pack("<IIfddd", width, height, res, *grid["origin"])

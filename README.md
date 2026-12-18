@@ -29,7 +29,7 @@ source install/setup.bash
 python3 src/inspection_robot_bridge/test/smoke_robot_platform_v1.py
 ```
 
-将 `scripts/observer.py` 部署为 `/home/ubuntu/shared/inspection-robot/app/observer.py`。同目录配套脚本为 `mapping.py`、`patrol.py`、`single_goal.py`、`route_plan.py`、`stage_map.py`、`keepout.py`、`keepout.launch.py` 和 `generate_keepout_mask.py`。IMU 补偿由厂商外设启动链加载 `app/imu_bias.py`。共享包 `inspection_robot_bridge/` 放在 `app/` 中或安装到已加载的工作空间。
+将 `scripts/observer.py` 部署为 `/home/ubuntu/shared/inspection-robot/app/observer.py`。同目录配套脚本为 `mapping.py`、`patrol.py`、`start_localization.py`、`single_goal.py`、`fixed_path.py`、`route_plan.py`、`stage_map.py`、`keepout.py`、`keepout.launch.py` 和 `generate_keepout_mask.py`。IMU 补偿由厂商外设启动链加载 `app/imu_bias.py`。共享包 `inspection_robot_bridge/` 放在 `app/` 中或安装到已加载的工作空间。
 
 车端根目录为 `/home/ubuntu/shared/inspection-robot`。令牌与启动配置放在 `config/`，`INSPECTION_ROBOT_MAPPING_DIR` 指向 `data/operations`，选中地图放在 `data/maps`，部署缓存默认使用 `data/deployments`。正式巡检若指定了 `INSPECTION_ROBOT_PATROL_STORE`，须迁移已有数据并继续使用该持久目录。切换前停止旧观察服务，不能同时运行两个实例。
 
@@ -44,14 +44,21 @@ python3 src/inspection_robot_bridge/test/smoke_robot_platform_v1.py
 | 旧观察环境 | 仍设置 `INSPECTION_ROBOT_NAV_EVALUATION=1` 时阻止启动。现场需保持只观察时请保留原版服务和脚本 |
 | 正式巡检与照片回传 | `INSPECTION_ROBOT_PATROL_ENABLED=true`、`INSPECTION_CLOUD_ENABLED=true`、持久目录 `INSPECTION_ROBOT_PATROL_STORE`，带拍照点时启用 `INSPECTION_IMAGE_UPLOAD_ENABLED=true` |
 
-在现场空闲时停止已有的手工观察进程，再执行 `systemctl --user daemon-reload` 和 `systemctl --user start inspection-robot`。只读检查使用 `systemctl --user status inspection-robot` 和 `journalctl --user -u inspection-robot`。默认监听回环地址。局域网测试车使用 HTTP 直连：设置 `INSPECTION_ROBOT_PREVIEW_HOST` 为车端局域网地址，清除 `INSPECTION_ROBOT_PREVIEW_CERT`、`INSPECTION_ROBOT_PREVIEW_KEY` 和 `INSPECTION_CLOUD_CA_FILE`，启用 `INSPECTION_CLOUD_ALLOW_HTTP=1`。管理端读取车端 HTTP 18086，`INSPECTION_ROBOT_HEARTBEAT_URL` 与 `INSPECTION_CLOUD_BASE_URL` 指向车端可达的管理端 HTTP 入口。用 `/live` 核对里程、雷达、IMU、RGB 的更新时间，用 `/preview.jpg` 检查新画面，以平台收到的新心跳判断在线。厂商建图或导航可独立运行。
+在现场空闲时停止已有的手工观察进程，再执行 `systemctl --user daemon-reload` 和 `systemctl --user start inspection-robot`。只读检查使用 `systemctl --user status inspection-robot` 和 `journalctl --user -u inspection-robot`。默认监听回环地址。局域网测试车使用 HTTP 直连：设置 `INSPECTION_ROBOT_PREVIEW_HOST=0.0.0.0` 以适应 DHCP 换址。此模式只允许本机 127.0.0.1 和心跳 URL 中的平台 IPv4 地址访问 18086，心跳 URL 须使用 IPv4 字面量。平台从认证心跳获取车端地址，无需在车端配置自身 IP。使用 HTTP 时，清除 `INSPECTION_ROBOT_PREVIEW_CERT`、`INSPECTION_ROBOT_PREVIEW_KEY` 和 `INSPECTION_CLOUD_CA_FILE`，启用 `INSPECTION_CLOUD_ALLOW_HTTP=1`。管理端读取车端 HTTP 18086，`INSPECTION_ROBOT_HEARTBEAT_URL` 与 `INSPECTION_CLOUD_BASE_URL` 指向车端可达的管理端 HTTP 入口。用 `/live` 核对里程、雷达、IMU、RGB 的更新时间，用 `/preview.jpg` 检查新画面，以平台收到的新心跳判断在线。厂商建图或导航可独立运行。
 
 ## 建图、导航与巡检
 
 1. 建图前核对驱动和会话归属。已有厂商建图时可从网页保存并上传，地图经平台审核后供路线使用。平台结束作业只停止本会话持有的进程组。
 2. 「建图管理 → 现场建图」先暂存所选地图，再加载导航。设备把 YAML、PGM 暂存在 `INSPECTION_ROBOT_MAPPING_DIR` 同级的 `maps/<assetId>/`；`selected.json` 记录资产 ID、文件名和摘要。地图摘要匹配且 map_server 就绪后，现场人员在自由区域核对并确认初始位姿，再检查 AMCL 和 TF。
-3. 正式巡检绑定不可变的路线和部署 ID，车端收到 START 时按需下载。普通路线绑定所选地图，带禁行区的路线须使用同一部署加载导航和过滤器。平台允许受管任务后，再由现场人员在已定位、Nav2 就绪的条件下启动。
+3. 正式巡检绑定已发布的路线版本。现场人员在任务详情确认「一键启动巡检」后，管理端按需暂存地图并加载导航。带禁行区的路线须使用同一部署加载导航和过滤器。车端在自动定位前按需下载部署，直接启动已有导航时也会核对路线与地图。
 4. 单点目标和取消都按 UUID 对账。心跳失联时由车端按配置取消原目标；是否停稳还需核对新鲜低速里程和现场状态。现场运动由操作员执行，同一时刻只使用一套控制入口。
+
+### 一键启动与返航
+
+- 初次定位时将小车静置在路线起点 0.6 米内。管理端需要远程启动、机器人管理和路线编辑权限。检查全程和返航通道，确认后保持页面可见。启动请求发出前取消准备可阻止后续发车，已提交的地图或定位操作可能继续。启动命令发出后使用任务控制，关闭页面无法停车。
+- [起点匹配](scripts/start_localization.py)使用三帧车体坐标系雷达数据，在起点周围搜索位置与朝向。遇到重复结构、遮挡或匹配不稳定时不自动发车。检查位置及地图，必要时在路线规划中手动定位，然后重新确认。
+- 车端复核 AMCL、TF、代价地图、导航状态和通信。导航会话和地图未变且定位仍有效时可以复用。自动定位的会话在发车前还会复核实时雷达。请勿在定位后搬动车辆。
+- 路线启用 `return_to_start` 时，最后一个检查点完成后返回发布的 `start_pose`，包括起点朝向。到位校验通过后才上报完成。异常中止遵循路线的 `failure_policy`，取消和急停不会自动触发返航。
 
 如需提前下载部署包，可手动运行 [部署包下载工具](tools/stage_deployment.py)。下载步骤只接收和校验文件，导航加载、定位和启动巡检分别在现场完成。
 

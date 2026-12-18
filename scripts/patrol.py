@@ -1,6 +1,8 @@
 """ROSOrin route execution over the same persistent single-goal operations as the web UI."""
+import fixed_path
 import hashlib
 import json
+import math
 import threading
 import time
 from pathlib import Path
@@ -17,6 +19,7 @@ class RosorinPatrol:
         self.ops, self.store, self.images = operations, store, images
         self.robot, self.boot, self.capture = robot, boot, capture
         self.state = json.loads(store.cloud_state("rosorin_patrol", "{}"))
+        self.ops.patrol = self
         self.ops.patrol_active = bool(self.state)
         self.recovering = bool(self.state)
         self.stop = threading.Event()
@@ -65,6 +68,77 @@ class RosorinPatrol:
             raise PlatformStoreError("KEEPOUT_VERSION_MISMATCH", "reload navigation for this deployment", 409)
         return mode
 
+    def deployed_route(self, deployment_id):
+        deployment = self.store.deployment(deployment_id)
+        if not deployment:
+            raise PlatformStoreError("MISSING_DEPLOYMENT", "route is not installed", 409)
+        mode = self.check_map(deployment)
+        raw = Path(deployment["routePath"]).read_bytes()
+        if hashlib.sha256(raw).hexdigest() != deployment["manifest"]["routeContentSha256"]:
+            raise PlatformStoreError("ROUTE_CHANGED", "installed route checksum mismatch")
+        doc = json.loads(raw)
+        if any(z["enabled"] for z in doc.get("keepout_zones", [])) and not mode.get("keepout"):
+            raise PlatformStoreError("KEEPOUT_NOT_LOADED", "load navigation with this deployment", 409)
+        return mode, doc
+
+    @staticmethod
+    def validate_guides(route):
+        ids = route["target_ids"]
+        guides = route.get("guide_points", [])
+        if not isinstance(guides, list):
+            raise PlatformStoreError("INVALID_GUIDE", "guide_points must be an array")
+        if not guides:
+            return
+        chain = ["start_pose", *ids] + (["start_pose"] if route.get("return_to_start") else [])
+        legs = {pair: i for i, pair in enumerate(zip(chain, chain[1:]))}
+        used = set(chain)
+        previous = -1
+        for n, guide in enumerate(guides, 1):
+            invalid = PlatformStoreError("INVALID_GUIDE", f"invalid guide G{n} or route segment")
+            if (not isinstance(guide, dict) or not isinstance(guide.get("pose"), dict)
+                    or not isinstance(guide.get("from_id"), str) or not isinstance(guide.get("to_id"), str)
+                    or not isinstance(guide.get("name"), str) or type(guide.get("auto_yaw")) is not bool
+                    or any(key in guide for key in ("capture_photo", "detection_template_id", "task_duration_sec",
+                                                    "detection_snapshot", "alarm_rules"))):
+                raise invalid
+            leg = legs.get((guide.get("from_id"), guide.get("to_id")), -1)
+            pose = guide["pose"]
+            if (not ids or len(set(ids)) != len(ids) or "start_pose" in ids or leg < 0 or leg < previous
+                    or not isinstance(guide.get("id"), str) or not guide["id"] or guide["id"] in used
+                    or set(pose) != {"x", "y", "yaw"}
+                    or not all(type(v) in (float, int) and math.isfinite(v) for v in pose.values())
+                    or abs(pose["yaw"]) > math.pi):
+                raise invalid
+            used.add(guide["id"])
+            previous = leg
+
+    @staticmethod
+    def active_guide(state):
+        # index counts finished inspection targets. guide_index is a separate
+        # cursor in the immutable, ordered guide list, persisted with each goal.
+        if not state or state.get("failure") or state["phase"] == "wait_cycle":
+            return None
+        guides = state["route"].get("guide_points", [])
+        cursor = state.get("guide_index", 0)
+        if cursor >= len(guides):
+            return None
+        idx = state["index"]
+        destination = state["points"][idx]["id"] if idx < len(state["points"]) else "start_pose"
+        return guides[cursor] if guides[cursor]["to_id"] == destination else None
+
+    def progress(self):
+        state = self.state
+        if not state:
+            return None
+        total = len(state["points"])
+        guide = self.active_guide(state)
+        return dict(executionId=state["start"]["executionId"], mode=state["mode"],
+                    guideNumber=state.get("guide_index", 0) + 1 if guide else None,
+                    guideName=guide.get("name") if guide else None,
+                    completed=state["index"], total=total, cycle=state["cycle"],
+                    returning=state["index"] == total and state["phase"] != "wait_cycle"
+                    and bool(state["route"].get("return_to_start") or state.get("failure")))
+
     def enqueue_cloud_command(self, cmd):
         with self.ops.lock:
             kind = cmd["type"]
@@ -73,26 +147,30 @@ class RosorinPatrol:
                 if state or self.ops.goal_cancellations or self.ops.db.execute(
                         "SELECT 1 FROM operations WHERE state IN ('RUNNING','UNCONFIRMED') LIMIT 1").fetchone():
                     raise PlatformStoreError("ROBOT_BUSY", "an operation still owns navigation", 409)
-                deployment = self.store.deployment(cmd["deploymentId"])
-                mode = self.check_map(deployment)
-                raw = Path(deployment["routePath"]).read_bytes()
-                if hashlib.sha256(raw).hexdigest() != deployment["manifest"]["routeContentSha256"]:
-                    raise PlatformStoreError("ROUTE_CHANGED", "installed route checksum mismatch")
-                doc = json.loads(raw)
+                mode, doc = self.deployed_route(cmd["deploymentId"])
+                if not self.ops.patrol_localized(mode):
+                    raise PlatformStoreError("LOCALIZATION_REQUIRED", "check localization before starting", 409)
                 route = next((r for r in doc["routes"] if r["id"] == cmd["executorRouteId"]), None)
                 if not route or doc.get("schedules"):
                     raise PlatformStoreError("UNSUPPORTED_ROUTE", "route missing or requires schedules")
-                if any(z["enabled"] for z in doc.get("keepout_zones", [])) and not mode.get("keepout"):
-                    raise PlatformStoreError("KEEPOUT_NOT_LOADED", "load navigation with this deployment", 409)
                 targets = {p["id"]: p for p in doc["targets"]}
                 points = [targets[i] for i in route["target_ids"]]
                 if not points or (any(t.get("capture_photo") for t in points) and
                                   (not cmd.get("taskId") or not self.images.capture_allowed())):
                     raise PlatformStoreError("ACTION_UNAVAILABLE", "no checkpoints or photo capture unavailable")
-                state = dict(start=cmd, mode="running", phase="next", index=0, cycle=1,
+                self.validate_guides(route)
+                state = dict(start=cmd, guide_index=0, mode="running", phase="next", index=0, cycle=1,
                              session=mode["sessionId"], owner=mode["operator"], route=route,
                              points=points, home=doc["start_pose"], retries=0)
-                self.ops.validate_goal(mode, self.goal_params(state, points[0]))
+                try:
+                    fixed = fixed_path.validate(state, self.ops.node)
+                except ValueError as exc:
+                    raise PlatformStoreError("INVALID_FIXED_PATH", str(exc)) from exc
+                if fixed and not self.ops.single_goal.fixed_ready():
+                    raise PlatformStoreError("FIXED_CONTROLLER_UNAVAILABLE", "reload managed navigation", 409)
+                for guide in route.get("guide_points", []):
+                    self.ops.validate_pose(mode, self.goal_params(state, guide))
+                self.ops.validate_goal(mode, self.goal_params(state, self.active_guide(state) or points[0]))
                 self.save(state, "route_started", cmd, "APPLIED")
                 return
             if state.get("control") and cmd["commandId"] == state["control"]["commandId"]:
@@ -125,6 +203,8 @@ class RosorinPatrol:
 
     def interrupt(self, reason, capture_failed=False):
         state = self.state
+        if self.active_guide(state):
+            reason = f"引导点 G{state['guide_index'] + 1} · {reason}"
         if state.get("control"):
             self.save({**state, "control": None}, "command_failed", state["control"], "FAILED", error_message=reason)
         self.save({**self.state, "mode": "paused", "error": reason}, "route_interrupted",
@@ -155,6 +235,13 @@ class RosorinPatrol:
                 reached = result["state"] == "SUCCEEDED" and not (control or self.recovering or lost or expired)
                 state = {**state, "goal": None}
                 if reached:
+                    state.pop("fixedResume", None)
+                if reached and self.active_guide(state):
+                    # The NAV_GOAL worker has verified standstill and arrival.
+                    # Never enter target dwell, photography or inspection events.
+                    self.save({**state, "phase": "next", "guide_index": state["guide_index"] + 1})
+                    return
+                if reached:
                     state.update(phase="arrived", capturePending=False, reachedAt=time.time(), readyAt=time.monotonic(),
                                  stoppedStamp=self.ops.node.get_clock().now().nanoseconds)
                     if state["index"] < len(state["points"]):
@@ -167,6 +254,9 @@ class RosorinPatrol:
                     if not control and state.get("error") == "STOP_UNCONFIRMED":
                         # The interruption was already recorded while evidence was missing.
                         self.save({**self.state, "error": result["reason"] or "STOP_CONFIRMATION_DELAYED"})
+                        return
+                    if state.get("fixedResume") and not (control or lost or self.recovering):
+                        self.interrupt("FIXED_PATH_TIMEOUT" if expired else result["reason"] or "FIXED_PATH_FAILED")
                         return
                     if not control and (result["reason"] or "").startswith(
                             ("KEEPOUT_", "SAFETY_", "NAV_ARRIVAL_", "STOP_", "PROCESS_RESTARTED",
@@ -212,15 +302,24 @@ class RosorinPatrol:
                 return
             index, points, route = state["index"], state["points"], state["route"]
             home = index == len(points)
-            point = state["home"] if home else points[index]
+            point = self.active_guide(state) or (state["home"] if home else points[index])
             if state["phase"] == "wait_cycle":
                 if time.monotonic() >= state["readyAt"]:
-                    self.save({**state, "phase": "next", "index": 0, "cycle": state["cycle"] + 1})
+                    self.save({**state, "phase": "next", "index": 0, "guide_index": 0, "cycle": state["cycle"] + 1})
                 return
             if state["phase"] == "next" and (not home or route.get("return_to_start") or state.get("failure")):
                 self.check_map(self.store.deployment(state["start"]["deploymentId"]))
                 op = str(uuid4())
+                path = fixed_path.section(state)
                 params = self.goal_params(state, point)
+                if path:
+                    if not state.get("fixedResume"):
+                        pose = self.ops.node.live(params["revision"])["pose"]
+                        if not pose or fixed_path.distance(path[0], pose) > .10:
+                            self.interrupt("FIXED_PATH_START_MISMATCH")
+                            return
+                    params.update(path[-1], fixedPath=path)
+                    state = {**state, "fixedResume": True}
                 # Persist intent first. A restart reconciles the UUID and never resends blindly.
                 self.save({**state, "goal": op, "goalRevision": params["revision"], "deadline": time.monotonic() + route.get("goal_timeout_sec", 120)})
                 try:
@@ -268,11 +367,19 @@ class RosorinPatrol:
 
     def goal_failed(self, reason):
         state = self.state
+        if self.active_guide(state):
+            # A failed guide must not be skipped by retry or abort-and-return.
+            self.interrupt(reason)
+            return
         if state["index"] < len(state["points"]):
             if state["retries"] < state["route"].get("max_retries_per_checkpoint", 0):
                 self.save({**state, "retries": state["retries"] + 1})
                 return
             if state["route"].get("failure_policy") == "abort_and_return_home":
+                if state["route"].get("guide_points") or state["route"].get("return_travel_mode") == "fixed":
+                    # A failed checkpoint is not a known origin for the final return leg.
+                    self.interrupt(f"巡检点未到达，无法确认返航路段 · {reason}")
+                    return
                 self.save({**state, "index": len(state["points"]), "failure": reason})
                 return
         point = state["points"][state["index"]]["id"] if state["index"] < len(state["points"]) else "return_to_start"

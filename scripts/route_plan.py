@@ -103,6 +103,14 @@ class RoutePlans:
         run = dict(goalId=row["id"], sessionId=params["sessionId"], revision=params["revision"],
                    target=[params["x"], params["y"]])
         state["execution"] = run
+        if params.get("fixedPath"):
+            with self.node.lock:
+                if self.node.nav_goals.get("follow_path") and not self.node.nav_goals.get("navigate_to_pose"):
+                    xy = [[p["x"], p["y"]] for p in params["fixedPath"]]
+                    run.update(plan=xy, travelMode="fixed", endpointErrorM=0.,
+                               lengthM=sum(math.dist(a,b) for a,b in zip(xy, xy[1:])),
+                               stamp=str(self.node.get_clock().now().nanoseconds), ageMs=0)
+            return
         sample = self.latest
         if not sample or sample[0][1] <= 0 or sample[0] != self.accepted or sample[0][0] != UUID(row["id"]).bytes:
             return

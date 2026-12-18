@@ -3,6 +3,7 @@ from collections import deque
 from typing import NamedTuple
 import base64
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -11,6 +12,7 @@ import struct
 import threading
 import time
 import urllib.request
+from urllib.parse import urlsplit
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -87,6 +89,7 @@ class Observer(Node):
         self.filter_applied = False
         self.free_cells = None
         self.odom_motion = None
+        self.odom_twist = None
         self.odom_stationary_since = None
         self.odom_pose = None
         self.odom_stationary_pose = None
@@ -517,6 +520,7 @@ class Observer(Node):
                 fresh = (stamp > self.odom_source_ns and
                          0 <= now_ns - stamp <= 350_000_000)
                 self.odom_pose = planar_pose(msg.pose.pose) if fresh else None
+                self.odom_twist = (twist.linear.x, twist.linear.y, twist.angular.z) if fresh else None
                 # Wheel speed can reach zero while the chassis is still rotating.
                 # Start the fixed drift baseline only after both sensors have settled.
                 speed = math.hypot(twist.linear.x, twist.linear.y)
@@ -579,6 +583,11 @@ class Observer(Node):
                                                 [str(legacy / "navigation-point1-b/launch/include/bringup.launch.py")],
                                                 [str(Path(__file__).with_name("keepout.launch.py"))]):
                         mode = "厂商导航"
+                    if os.environ.get("INSPECTION_ROBOT_MAPPING_DIR") and len(args) > index+2:
+                        entry = Path(args[index+2])
+                        root = Path(os.environ["INSPECTION_ROBOT_MAPPING_DIR"])
+                        if entry.parent.parent.parent == root and entry.parts[-2:] == ("navigation", "bringup.launch.py"):
+                            mode = "厂商导航"
                     if mode:
                         launches.append(dict(mode=mode, pid=int(proc.name)))
         for driver in drivers:
@@ -724,7 +733,25 @@ class Observer(Node):
         result["health"] = self.health()
         return result
 
-    def scan_points(self, scans):
+    def stationary_scans(self):
+        with self.lock:
+            since = self.odom_stationary_since
+            scans = list(reversed(self.scans))
+        frames = {}
+        for received, msg in scans:
+            if since is None or received < since or time.monotonic() - received > 1.5:
+                break
+            stamp = rclpy.time.Time.from_msg(msg.header.stamp).nanoseconds
+            if not 0 <= self.get_clock().now().nanoseconds - stamp < 1_500_000_000:
+                continue
+            points = self.scan_points([(received, msg)], "base_footprint")
+            if points:
+                frames[stamp] = points
+            if len(frames) == 3:
+                return list(frames.values())
+        raise RuntimeError("INSUFFICIENT_SCAN")
+
+    def scan_points(self, scans, target="map", *, full=False):
         now_ns = self.get_clock().now().nanoseconds
         for received, msg in scans:
             if time.monotonic() - received > 2:
@@ -733,12 +760,12 @@ class Observer(Node):
             if not 0 <= now_ns - stamp.nanoseconds <= 2_000_000_000:
                 continue
             try:
-                tf = self.transforms.lookup_transform("map", msg.header.frame_id, stamp)
+                tf = self.transforms.lookup_transform(target, msg.header.frame_id, stamp)
                 break
             except TransformException:
                 continue
         else:
-            if scans and self.nav_states.get("amcl") == "active" and time.monotonic() - self.last_missing_scan_log > 5:
+            if target == "map" and scans and self.nav_states.get("amcl") == "active" and time.monotonic() - self.last_missing_scan_log > 5:
                 self.last_missing_scan_log = time.monotonic()
                 latest = rclpy.time.Time.from_msg(scans[0][1].header.stamp)
                 details = []
@@ -753,7 +780,7 @@ class Observer(Node):
         xx, xy = 1-2*(q.y*q.y+q.z*q.z), 2*(q.x*q.y-q.z*q.w)
         yx, yy = 2*(q.x*q.y+q.z*q.w), 1-2*(q.x*q.x+q.z*q.z)
         points = []
-        for i in range(0, len(msg.ranges), max(1, math.ceil(len(msg.ranges)/180))):
+        for i in range(0, len(msg.ranges), 1 if full else max(1, math.ceil(len(msg.ranges)/180))):
             r = msg.ranges[i]
             if math.isfinite(r) and msg.range_min <= r <= msg.range_max:
                 angle = msg.angle_min + i * msg.angle_increment
@@ -777,7 +804,18 @@ class Observer(Node):
             return health
 
 
-def snapshot_handler(node, operations=None):
+def preview_peers(host, heartbeat_url):
+    if host != "0.0.0.0":
+        return None
+    # A wildcard listener survives DHCP changes. Only the configured platform
+    # and local diagnostics may reach it, even on other network interfaces.
+    platform = ipaddress.IPv4Address(urlsplit(heartbeat_url).hostname)
+    if platform.is_unspecified or platform.is_multicast:
+        raise ValueError("Expected a unicast IPv4 platform address")
+    return frozenset(("127.0.0.1", str(platform)))
+
+
+def snapshot_handler(node, operations=None, peers=None):
     bridge = CvBridge()
     preview_lock = threading.Lock()
     cached_frame = cached_jpeg = None
@@ -799,6 +837,11 @@ def snapshot_handler(node, operations=None):
             return msg, cached_jpeg
 
     class Snapshot(BaseHTTPRequestHandler):
+        def handle(self):
+            if peers is not None and self.client_address[0] not in peers:
+                return
+            super().handle()
+
         def end_headers(self):
             # Tell pooled HTTP clients this HTTP/1.0 connection ends after the response.
             if self.close_connection and not any(
@@ -923,7 +966,7 @@ def main():
                                        uploader, single_goal)
     host = os.getenv("INSPECTION_ROBOT_PREVIEW_HOST") or "127.0.0.1"
     address = (host, int(os.getenv("INSPECTION_ROBOT_PREVIEW_PORT", "18086")))
-    handler = snapshot_handler(node, operations)
+    handler = snapshot_handler(node, operations, preview_peers(host, url))
     if not (os.getenv("INSPECTION_ROBOT_PREVIEW_CERT") or os.getenv("INSPECTION_ROBOT_PREVIEW_KEY")):
         server = ThreadingHTTPServer(address, handler)
     else:

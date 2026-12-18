@@ -67,6 +67,8 @@ class MappingOperations:
             raise RuntimeError("Legacy observation-only environment is incompatible with Point1 B")
         self.goal_cancellations = {}
         self.patrol_active = False
+        self.patrol = None
+        self.localized = None
         self.plans = None
         if single_goal:
             from route_plan import RoutePlans
@@ -216,6 +218,14 @@ class MappingOperations:
             row = self.db.execute("SELECT id FROM operations WHERE operator=? ORDER BY updated DESC LIMIT 1",
                                   (operator,)).fetchone()
             state["patrolActive"] = self.patrol_active
+            state["operationBusy"] = bool(running or self.goal_cancellations or self.db.execute(
+                "SELECT 1 FROM operations WHERE state='UNCONFIRMED' LIMIT 1").fetchone())
+            state["autoPatrolPreparation"] = self.patrol is not None and self.single_goal is not None
+            state["guidePointsSupported"] = self.patrol is not None
+            state["fixedPathSupported"] = bool(self.patrol is not None and self.single_goal and self.single_goal.fixed_installed)
+            state["fixedPathReady"] = bool(state["fixedPathSupported"] and self.single_goal.fixed_ready())
+            state["patrolProgress"] = self.patrol.progress() if self.patrol else None
+            state["patrolLocalized"] = not self.patrol_active and self.patrol_localized(state)
             with self.node.lock:
                 motion = self.node.odom_motion
                 since = self.node.odom_stationary_since
@@ -268,19 +278,23 @@ class MappingOperations:
             if patrol or not self.plans:
                 raise OperationError(409, "PLANNER_NOT_READY")
             return self.plans.preview(op_id, operator, params)
-        if kind not in ("MAP_STAGE", "MAP_START", "MAP_STOP", "MAP_SAVE", "MAP_LOAD", "NAV_STOP", "SET_INITIAL_POSE", "NAV_GOAL", "NAV_CANCEL") or not isinstance(params, dict):
+        if kind not in ("MAP_STAGE", "MAP_START", "MAP_STOP", "MAP_SAVE", "MAP_LOAD", "NAV_STOP", "SET_INITIAL_POSE", "AUTO_LOCALIZE", "NAV_GOAL", "NAV_CANCEL") or not isinstance(params, dict):
             raise OperationError(422, "INVALID_OPERATION")
         fields = {"MAP_STAGE": {"mapAssetId"}, "MAP_LOAD": {"mapAssetId"}, "NAV_STOP": {"sessionId"}, "MAP_START": set(), "MAP_STOP": {"sessionId"}, "MAP_SAVE": {"sessionId", "name"}}
         pose_fields = {"x", "y", "yaw"} if kind in ("SET_INITIAL_POSE", "NAV_GOAL") else set()
-        if kind == "MAP_LOAD" and "deploymentId" in params:
+        fields["AUTO_LOCALIZE"] = {"sessionId", "revision", "deploymentId"}
+        if kind in ("AUTO_LOCALIZE", "MAP_LOAD") and "deploymentId" in params:
             if not isinstance(params["deploymentId"], str) or not re.fullmatch(r"deploy_[A-Za-z0-9_]{1,120}", params["deploymentId"]):
                 raise OperationError(422, "INVALID_DEPLOYMENT_ID")
             fields["MAP_LOAD"].add("deploymentId")
         fields["SET_INITIAL_POSE"] = pose_fields | {"sessionId", "revision"}
         fields["NAV_GOAL"] = fields["SET_INITIAL_POSE"] | {"goalWindow"}
+        # Only the frozen patrol document may supply a path, never HTTP callers.
+        if patrol and kind == "NAV_GOAL" and "fixedPath" in params:
+            fields["NAV_GOAL"].add("fixedPath")
         fields["NAV_CANCEL"] = {"sessionId", "goalId"}
         if (set(params) != fields[kind]
-                or any(not isinstance(params[k], str) for k in fields[kind] - pose_fields)
+                or any(not isinstance(params[k], str) for k in fields[kind] - pose_fields - {"fixedPath"})
                 or any(type(params[k]) not in (int, float) or abs(params[k]) > 1e9
                        or not math.isfinite(params[k]) for k in pose_fields)):
             raise OperationError(422, "INVALID_PARAMETERS")
@@ -344,6 +358,11 @@ class MappingOperations:
                     if self.single_goal is None:
                         raise OperationError(409, "SINGLE_GOAL_DISABLED")
                     self.validate_goal(state, params, manual=not patrol)
+                if kind == "AUTO_LOCALIZE":
+                    if not self.patrol or not self.single_goal or not state.get("ready") or state["mode"] != "MANAGED_NAVIGATION":
+                        raise OperationError(409, "NOT_MANAGED_NAVIGATION")
+                    if not self.single_goal.stationary() or self.single_goal.safety_issue():
+                        raise OperationError(409, "ROBOT_NOT_STATIONARY")
                 if kind == "SET_INITIAL_POSE":
                     self.validate_pose(state, params)
                 if kind == "NAV_STOP" and state["mode"] != "MANAGED_NAVIGATION":
@@ -367,6 +386,8 @@ class MappingOperations:
             raise OperationError(409, issue)
         if not self.single_goal.stationary():
             raise OperationError(409, "ROBOT_NOT_STATIONARY")
+        if "fixedPath" in params and (manual or not self.single_goal.fixed_ready()):
+            raise OperationError(409, "FIXED_CONTROLLER_UNAVAILABLE")
         window = params["goalWindow"]
         if (not re.fullmatch(r"[0-9]{1,20}", window)
                 or not 0 <= time.monotonic_ns() - int(window) <= 10_000_000_000):
@@ -450,6 +471,13 @@ class MappingOperations:
         def progress(value):
             update("UNCONFIRMED" if value == "GOAL_RESULT_UNKNOWN" else "RUNNING", value, pending=True)
 
+        def passed():
+            with self.lock:
+                current = self.patrol.state
+                if current.get("goal") != op_id or not self.patrol.active_guide(current):
+                    raise ValueError("FIXED_GUIDE_ORDER")
+                self.patrol.save({**current, "guide_index": current["guide_index"] + 1})
+
         try:
             if stored:
                 # Nav2 may have discarded the result by restart. Never replay the motion.
@@ -457,7 +485,7 @@ class MappingOperations:
             else:
                 state, reason = self.single_goal.execute(
                     op_id, params, cancellation, progress, recover,
-                    (lambda: self.filter_ready(binding)) if binding else None)
+                    (lambda: self.filter_ready(binding)) if binding else None, passed=passed)
             if state in ("SUCCEEDED", "CANCELED", "FAILED") and reason not in ("GOAL_REJECTED", "NAV_OR_LINK_UNAVAILABLE"):
                 update("RUNNING", "WAITING_STOP_OBSERVATION", terminal=json.dumps([state, reason]))
                 terminal = time.monotonic()
@@ -482,6 +510,73 @@ class MappingOperations:
         except Exception as exc:
             state, reason = "UNCONFIRMED", str(exc)[:240]
         update(state, reason)
+
+    def patrol_localized(self, state):
+        if (not self.localized or not state.get("ready") or not self.single_goal
+                or self.localized[:2] != (state["sessionId"], self.node.map_revision)):
+            return False
+        live = self.node.live(self.node.map_revision)
+        nav = live["navigation"]
+        if (not live["pose"] or nav["localizationIssue"] or not self.single_goal.link_ok()
+                or not self.single_goal.client.server_is_ready()
+                or any(nav["lifecycle"].get(k) != "active" for k in ("controller_server", "bt_navigator"))):
+            return False
+        matcher = self.localized[2]
+        if matcher is None:  # Explicit manual calibration has already passed AMCL validation.
+            return True
+        try:
+            return all(matcher.agrees(live["pose"], scan) for scan in self.node.stationary_scans())
+        except (ValueError, RuntimeError):
+            return False
+
+    def fetch_deployment(self, deployment_id, asset_id=None):
+        from inspection_robot_bridge.platform_cloud_client import PlatformCloudClient
+        from inspection_robot_bridge.platform_store import DeploymentStore
+        store = self.patrol.store if self.patrol else DeploymentStore(
+            Path(os.environ.get("INSPECTION_ROBOT_PATROL_STORE") or self.root.parent / "deployments"))
+        client = PlatformCloudClient(store, None, os.environ["INSPECTION_ROBOT_DEVICE_ID"], "",
+                                     token=Path(os.environ["INSPECTION_ROBOT_DEVICE_TOKEN_FILE"]).read_text().strip())
+        if not client.configured:
+            raise OperationError(409, "DEVICE_CLOUD_NOT_CONFIGURED")
+        selected = self.navigation_asset(verify=True)
+        if not selected or (asset_id and selected["assetId"] != asset_id):
+            raise OperationError(409, "MAP_NOT_STAGED")
+        client.download_deployment(deployment_id,
+                                   local_map=lambda manifest: self.deployment_map_files(selected, manifest))
+        installed = store.deployment(deployment_id)
+        if not installed:
+            raise OperationError(409, "MISSING_DEPLOYMENT")
+        return installed
+
+    def match_start(self, params):
+        from start_localization import StartMatcher
+        if not self.patrol.store.deployment(params["deploymentId"]):
+            self.fetch_deployment(params["deploymentId"])
+        with self.lock:
+            mode, doc = self.patrol.deployed_route(params["deploymentId"])
+            if mode["sessionId"] != params["sessionId"]:
+                raise RuntimeError("SESSION_CHANGED")
+        deadline = time.monotonic() + 35
+        while True:
+            with self.node.lock:
+                if params["revision"] != self.node.map_revision:
+                    raise RuntimeError("MAP_CHANGED")
+                grid = self.node.map_snapshot
+                since = self.node.odom_stationary_since
+                active = self.node.nav_states.get("amcl") == "active"
+            # Navigation servers may be waiting on the first map -> odom transform.
+            # Verify them after localization, before permitting START.
+            if active and self.node.pose_client.service_is_ready():
+                break
+            if time.monotonic() >= deadline:
+                raise RuntimeError("AMCL_NOT_READY")
+            time.sleep(.25)
+        matcher = StartMatcher(grid)
+        pose = matcher.estimate(doc["start_pose"]["pose"], self.node.stationary_scans())
+        if (not self.single_goal.link_ok() or self.single_goal.safety_issue() or not self.single_goal.stationary()
+                or since != self.node.odom_stationary_since):
+            raise RuntimeError("STATIONARY_OR_LINK_LOST")
+        return matcher, pose
 
     def validate_pose(self, state, params):
         if state["mode"] != "MANAGED_NAVIGATION" or not state["ready"]:
@@ -633,7 +728,13 @@ class MappingOperations:
                 from stage_map import stage_map
                 stage_map(self.root.parent / "maps", params["mapAssetId"],
                           saved_maps=self.saved_maps, log=self.node.get_logger().info)
-            elif kind == "SET_INITIAL_POSE":
+            elif kind in ("SET_INITIAL_POSE", "AUTO_LOCALIZE"):
+                with self.lock:
+                    self.localized = None
+                matcher = None
+                if kind == "AUTO_LOCALIZE":
+                    matcher, pose = self.match_start(params)
+                    params = {**params, **pose}
                 with self.lock:
                     self.validate_pose(self.status(), params)
                 def checking_localization():
@@ -646,7 +747,7 @@ class MappingOperations:
                         row = self.db.execute("SELECT pid FROM session WHERE id=? AND kind='MAP_LOAD'",
                                               (params["sessionId"],)).fetchone()
                         latest = self.db.execute("SELECT id FROM operations WHERE json_extract(body,'$.kind') "
-                                                 "IN ('SET_INITIAL_POSE','NAV_STOP') ORDER BY rowid DESC LIMIT 1").fetchone()
+                                                 "IN ('SET_INITIAL_POSE','AUTO_LOCALIZE','NAV_STOP') ORDER BY rowid DESC LIMIT 1").fetchone()
                         if not row or not latest or latest["id"] != op_id or self.patrol_active:
                             return False
                         try:
@@ -655,6 +756,31 @@ class MappingOperations:
                             return False
 
                 self.node.set_initial_pose(params, checking_localization, session_current)
+                if matcher:
+                    deadline = time.monotonic() + 15
+                    while True:
+                        with self.lock:
+                            mode = self.status()
+                            ready = (mode.get("ready") and self.single_goal.client.server_is_ready()
+                                     and all(self.node.nav_states.get(k) == "active"
+                                             for k in ("controller_server", "bt_navigator"))
+                                     and (not mode.get("keepout") or self.filter_ready(mode["keepout"])))
+                        if ready:
+                            break
+                        if not session_current() or time.monotonic() >= deadline:
+                            raise RuntimeError("NAV_OR_FILTER_NOT_READY")
+                        time.sleep(.25)
+                with self.lock:
+                    if not session_current():
+                        raise RuntimeError("SESSION_CHANGED")
+                    if matcher:
+                        from start_localization import angle_delta
+                        actual = self.node.live(params["revision"])["pose"]
+                        if (not actual or math.hypot(actual["x"]-params["x"], actual["y"]-params["y"]) > .15
+                                or abs(angle_delta(actual["yaw"], params["yaw"])) > .15
+                                or not all(matcher.agrees(actual, s) for s in self.node.stationary_scans())):
+                            raise RuntimeError("AMCL_START_MISMATCH")
+                    self.localized = (params["sessionId"], params["revision"], matcher)
             elif kind == "MAP_SAVE":
                 prefix = folder / params["name"]
                 subprocess.run(["ros2", "run", "nav2_map_server", "map_saver_cli", "-t", "/map",
@@ -670,21 +796,7 @@ class MappingOperations:
                 deployment = None
                 binding = None
                 if kind == "MAP_LOAD" and params.get("deploymentId"):
-                    from inspection_robot_bridge.platform_cloud_client import PlatformCloudClient
-                    from inspection_robot_bridge.platform_store import DeploymentStore
-                    store = DeploymentStore(Path(os.environ.get("INSPECTION_ROBOT_PATROL_STORE") or self.root.parent / "deployments"))
-                    client = PlatformCloudClient(store, None, os.environ["INSPECTION_ROBOT_DEVICE_ID"], "",
-                                                 token=Path(os.environ["INSPECTION_ROBOT_DEVICE_TOKEN_FILE"]).read_text().strip())
-                    if not client.configured:
-                        raise OperationError(409, "DEVICE_HTTPS_NOT_CONFIGURED")
-                    selected = self.navigation_asset(verify=True)
-                    if not selected or selected["assetId"] != params["mapAssetId"]:
-                        raise OperationError(409, "MAP_NOT_STAGED")
-                    client.download_deployment(
-                        params["deploymentId"],
-                        local_map=lambda manifest: self.deployment_map_files(selected, manifest),
-                    )
-                    deployment = store.deployment(params["deploymentId"])
+                    deployment = self.fetch_deployment(params["deploymentId"], params["mapAssetId"])
                 with self.lock:
                     if self.status()["mode"] != "IDLE":
                         raise RuntimeError("MODE_IN_USE")
@@ -703,6 +815,9 @@ class MappingOperations:
                         command, binding = prepare(folder / "keepout", deployment, self.navigation_asset(True),
                                                    FACTORY_NAV, command)
                         binding["deploymentId"] = params["deploymentId"]
+                    elif kind == "MAP_LOAD":
+                        from keepout import redirect_controller
+                        command[2] = redirect_controller(folder / "navigation", FACTORY_NAV)
                     started = time.time()
                     log_path = folder / "slam.log"
                     with log_path.open("w") as log:
